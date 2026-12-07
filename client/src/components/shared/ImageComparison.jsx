@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Columns, Layers, ZoomIn, ImageOff } from 'lucide-react';
 
 const FallbackPanel = ({ label }) => (
@@ -11,16 +11,11 @@ const FallbackPanel = ({ label }) => (
 const ImageComparison = ({ beforeImage, afterImage, compact = false }) => {
   const [mode, setMode] = useState('slider'); // 'slider' | 'side'
   const [sliderPosition, setSliderPosition] = useState(50);
-  const [beforeError, setBeforeError] = useState(false);
-  const [afterError, setAfterError] = useState(false);
+  const [failedBeforeUrl, setFailedBeforeUrl] = useState(null);
+  const [failedAfterUrl, setFailedAfterUrl] = useState(null);
 
-  useEffect(() => {
-    setBeforeError(false);
-  }, [beforeImage]);
-
-  useEffect(() => {
-    setAfterError(false);
-  }, [afterImage]);
+  const beforeError = failedBeforeUrl === beforeImage;
+  const afterError = failedAfterUrl === afterImage;
 
   const heightClass = compact
     ? 'h-[240px] sm:h-[280px]'
@@ -70,7 +65,7 @@ const ImageComparison = ({ beforeImage, afterImage, compact = false }) => {
                 src={afterImage}
                 alt="After disaster"
                 className="absolute inset-0 w-full h-full object-cover"
-                onError={() => setAfterError(true)}
+                onError={() => setFailedAfterUrl(afterImage)}
               />
             )}
 
@@ -85,7 +80,7 @@ const ImageComparison = ({ beforeImage, afterImage, compact = false }) => {
                   src={beforeImage}
                   alt="Before disaster"
                   className="w-full h-full object-cover"
-                  onError={() => setBeforeError(true)}
+                  onError={() => setFailedBeforeUrl(beforeImage)}
                 />
               )}
             </div>
@@ -129,7 +124,7 @@ const ImageComparison = ({ beforeImage, afterImage, compact = false }) => {
                   src={beforeImage}
                   alt="Before disaster"
                   className="w-full h-full object-cover"
-                  onError={() => setBeforeError(true)}
+                  onError={() => setFailedBeforeUrl(beforeImage)}
                 />
               )}
               <div className="absolute top-3 left-3 bg-bg-charcoal/90 backdrop-blur-sm text-text-main text-[11px] font-semibold px-2.5 py-1 rounded border border-border-dark tracking-wider">
@@ -144,7 +139,7 @@ const ImageComparison = ({ beforeImage, afterImage, compact = false }) => {
                   src={afterImage}
                   alt="After disaster"
                   className="w-full h-full object-cover"
-                  onError={() => setAfterError(true)}
+                  onError={() => setFailedAfterUrl(afterImage)}
                 />
               )}
               <div className="absolute top-3 right-3 bg-bg-charcoal/90 backdrop-blur-sm text-brand font-semibold text-[11px] px-2.5 py-1 rounded border border-border-dark tracking-wider">

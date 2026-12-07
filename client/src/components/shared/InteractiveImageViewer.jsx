@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ImageOff } from 'lucide-react';
 
 /**
@@ -37,19 +37,11 @@ const InteractiveImageViewer = ({
   onAddBox = null,
   showLegend = false
 }) => {
-  const [failed, setFailed] = useState(false);
-  const [naturalSize, setNaturalSize] = useState({ width: imageWidth || 0, height: imageHeight || 0 });
+  const [failedSrc, setFailedSrc] = useState(null);
+  const [loadedSize, setLoadedSize] = useState({ src: null, width: 0, height: 0 });
   const imgRef = useRef(null);
 
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
-
-  useEffect(() => {
-    if (imageWidth && imageHeight) {
-      setNaturalSize({ width: imageWidth, height: imageHeight });
-    }
-  }, [imageWidth, imageHeight]);
+  const failed = failedSrc === src;
 
   if (!src || failed) {
     return (
@@ -60,8 +52,8 @@ const InteractiveImageViewer = ({
     );
   }
 
-  const effWidth = imageWidth || naturalSize.width || 1000;
-  const effHeight = imageHeight || naturalSize.height || 1000;
+  const effWidth = imageWidth || (loadedSize.src === src ? loadedSize.width : 0) || 1000;
+  const effHeight = imageHeight || (loadedSize.src === src ? loadedSize.height : 0) || 1000;
 
   const handleImageClick = (event) => {
     if (!reviewMode || !onAddBox || !imgRef.current) return;
@@ -98,11 +90,11 @@ const InteractiveImageViewer = ({
           <div className="flex flex-wrap items-center gap-3">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-3.5 h-3 border-2 border-solid border-[#DC2626] rounded-[2px] inline-block" />
-              Confirmed
+              Clearly visible
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-3.5 h-3 border-2 border-dashed border-[#D97706] rounded-[2px] inline-block" />
-              Possible (verify)
+              Unclear / partly visible (check manually)
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-3.5 h-3 border-2 border-solid border-[#059669] rounded-[2px] inline-block" />
@@ -127,13 +119,14 @@ const InteractiveImageViewer = ({
             className="max-h-[580px] w-auto block select-none"
             onLoad={(e) => {
               if (!imageWidth || !imageHeight) {
-                setNaturalSize({
+                setLoadedSize({
+                  src,
                   width: e.currentTarget.naturalWidth,
                   height: e.currentTarget.naturalHeight
                 });
               }
             }}
-            onError={() => setFailed(true)}
+            onError={() => setFailedSrc(src)}
           />
 
           {boxes.map((box, idx) => {
@@ -151,12 +144,14 @@ const InteractiveImageViewer = ({
             let labelBg = 'bg-brand';
 
             if (box.tier) {
-              switch (box.tier) {
+              switch (String(box.tier).toLowerCase()) {
+                case 'clear':
                 case 'confirmed':
                   borderStyle = 'border-2 border-solid border-[#DC2626]';
                   bgColor = 'bg-[#DC2626]/10';
                   labelBg = 'bg-[#DC2626]';
                   break;
+                case 'unclear':
                 case 'possible':
                   borderStyle = 'border-2 border-dashed border-[#D97706]';
                   bgColor = 'bg-[#D97706]/10';

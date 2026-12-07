@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -24,6 +24,7 @@ import ImageComparison from '../components/shared/ImageComparison';
 import InteractiveImageViewer from '../components/shared/InteractiveImageViewer';
 import HonestyBanners from '../components/shared/HonestyBanners';
 import ThermalReviewSection from '../components/shared/ThermalReviewSection';
+import VisibilityTooltip from '../components/shared/VisibilityTooltip';
 import { BuildingDamageRateChart, SeverityDistributionChart } from '../components/shared/DisasterCharts';
 import { ErrorState } from '../components/ui/StateComponents';
 import {
@@ -129,56 +130,54 @@ const AnalysisDetails = () => {
   const location = useLocation();
   const backSearch = location.state?.backSearch || '';
 
-  const [record, setRecord] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const requestKey = `${type}|${id || ''}|${refreshTick}`;
+  const [detailState, setDetailState] = useState({
+    key: null,
+    record: null,
+    error: null
+  });
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [downloadError, setDownloadError] = useState(null);
   const [modalData, setModalData] = useState(null);
 
-  const abortRef = useRef(null);
-
-  const fetchDetail = useCallback(async () => {
-    if (!id) {
-      setError('Analysis ID is missing.');
-      setLoading(false);
-      return;
-    }
-
-    if (abortRef.current) {
-      abortRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const { data } = await getHistoryRecordDetail(type, id, controller.signal);
-      if (!controller.signal.aborted) {
-        setRecord(data?.record || data || null);
-      }
-    } catch (err) {
-      const msg = extractApiErrorMessage(err, 'Failed to load analysis report.');
-      if (msg && !controller.signal.aborted) {
-        setError(msg);
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        setLoading(false);
-      }
-    }
-  }, [type, id]);
+  const handleRetry = () => {
+    setRefreshTick((c) => c + 1);
+  };
 
   useEffect(() => {
-    fetchDetail();
+    if (!id) return undefined;
+    const controller = new AbortController();
+
+    getHistoryRecordDetail(type, id, controller.signal)
+      .then(({ data }) => {
+        if (!controller.signal.aborted) {
+          setDetailState({
+            key: requestKey,
+            record: data?.record || data || null,
+            error: null
+          });
+        }
+      })
+      .catch((err) => {
+        const msg = extractApiErrorMessage(err, 'Failed to load analysis report.');
+        if (msg && !controller.signal.aborted) {
+          setDetailState({
+            key: requestKey,
+            record: null,
+            error: msg
+          });
+        }
+      });
+
     return () => {
-      if (abortRef.current) {
-        abortRef.current.abort();
-      }
+      controller.abort();
     };
-  }, [fetchDetail]);
+  }, [type, id, requestKey]);
+
+  const loading = Boolean(id) && detailState.key !== requestKey;
+  const record = id && detailState.key === requestKey ? detailState.record : null;
+  const error = !id ? 'Analysis ID is missing.' : detailState.key === requestKey ? detailState.error : null;
 
   const handleDownloadPdf = async () => {
     if (!record) return;
@@ -300,9 +299,9 @@ const AnalysisDetails = () => {
       {loading ? (
         <DetailsSkeleton />
       ) : error ? (
-        <ErrorState message={error} onRetry={fetchDetail} />
+        <ErrorState message={error} onRetry={handleRetry} />
       ) : !record ? (
-        <ErrorState message="Analysis record not found." onRetry={fetchDetail} />
+        <ErrorState message="Analysis record not found." onRetry={handleRetry} />
       ) : (
         <div className="space-y-6">
           {/* Report Header Card */}
@@ -337,8 +336,9 @@ const AnalysisDetails = () => {
                 <div className="bg-bg-charcoal border border-border-dark rounded-lg p-4 sm:col-span-2">
                   <div className="flex items-center gap-1.5 text-[11px] text-text-sec uppercase tracking-wider mb-1">
                     <Users className="w-3.5 h-3.5 text-brand" /> People Estimate {thermalSummary.humanReviewed ? '(Human Verified)' : ''}
+                    <VisibilityTooltip />
                   </div>
-                  <div className="text-[19px] sm:text-[21px] font-bold text-text-main tabular-nums">
+                  <div className="text-[17px] sm:text-[19px] font-bold text-text-main tabular-nums">
                     {formatPeopleHeadline(thermalSummary)}
                   </div>
                   <div className="text-[11px] text-text-muted mt-1">{getDetectorSourceLabel(record)}</div>
@@ -367,7 +367,9 @@ const AnalysisDetails = () => {
                 <ThermalReviewSection
                   record={record}
                   imageSrc={resolveAssetUrl(record.imagePath)}
-                  onRecordUpdated={(updated) => setRecord(updated)}
+                  onRecordUpdated={(updated) =>
+                    setDetailState({ key: requestKey, record: updated, error: null })
+                  }
                 />
               </div>
 

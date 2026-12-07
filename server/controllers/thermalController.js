@@ -34,6 +34,7 @@ async function executeAndPersistThermalAnalysis({ file, uploadedPath, requestHas
       radiometric: prediction.radiometric,
       peopleSummary: prediction.peopleSummary,
       consistency: prediction.consistency,
+      pathComparison: prediction.pathComparison,
       descriptionValidation: prediction.descriptionValidation,
       status: 'COMPLETED',
       requestHash,
@@ -169,23 +170,40 @@ exports.submitHumanReview = async (req, res, next) => {
     const rawBoxes = Array.isArray(req.body?.boxes) ? req.body.boxes : [];
     const cleanedBoxes = rawBoxes
       .filter((b) => b && Array.isArray(b.bbox) && b.bbox.length === 4)
-      .map((b) => ({
-        bbox: b.bbox.map((v) => Number(v) || 0),
-        bbox_norm: Array.isArray(b.bbox_norm) && b.bbox_norm.length === 4 ? b.bbox_norm.map((v) => Number(v) || 0) : [],
-        score: typeof b.score === 'number' && Number.isFinite(b.score) ? b.score : null,
-        tier: ['confirmed', 'possible', 'manual'].includes(b.tier) ? b.tier : 'manual'
-      }));
+      .map((b) => {
+        const rawTier = String(b.tier || '').trim().toLowerCase();
+        const tier =
+          rawTier === 'confirmed'
+            ? 'clear'
+            : rawTier === 'possible'
+              ? 'unclear'
+              : ['clear', 'unclear', 'manual'].includes(rawTier)
+                ? rawTier
+                : 'manual';
+        return {
+          bbox: b.bbox.map((v) => Number(v) || 0),
+          bbox_norm: Array.isArray(b.bbox_norm) && b.bbox_norm.length === 4 ? b.bbox_norm.map((v) => Number(v) || 0) : [],
+          score: typeof b.score === 'number' && Number.isFinite(b.score) ? b.score : null,
+          tier,
+          tier_reason: typeof b.tier_reason === 'string' ? b.tier_reason : '',
+          area_ratio: typeof b.area_ratio === 'number' ? b.area_ratio : null,
+          height_ratio: typeof b.height_ratio === 'number' ? b.height_ratio : null,
+          max_neighbour_iou: typeof b.max_neighbour_iou === 'number' ? b.max_neighbour_iou : null
+        };
+      });
 
-    const confirmed = cleanedBoxes.filter((b) => b.tier === 'confirmed' || b.tier === 'manual').length;
-    const possible = cleanedBoxes.filter((b) => b.tier === 'possible').length;
-    const estimatedMin = confirmed;
-    const estimatedMax = confirmed + possible;
+    const clear = cleanedBoxes.filter((b) => b.tier === 'clear' || b.tier === 'manual').length;
+    const unclear = cleanedBoxes.filter((b) => b.tier === 'unclear').length;
+    const estimatedMin = clear;
+    const estimatedMax = clear + unclear;
 
     record.humanReview = {
       reviewed: true,
       reviewedAt: new Date(),
-      confirmed,
-      possible,
+      clear,
+      unclear,
+      confirmed: clear,
+      possible: unclear,
       estimated_min: estimatedMin,
       estimated_max: estimatedMax,
       boxes: cleanedBoxes,
@@ -194,11 +212,11 @@ exports.submitHumanReview = async (req, res, next) => {
 
     record.peopleDetected = estimatedMax;
     record.riskLevel = computeThermalPriority({
-      confirmed,
-      possible,
+      clear,
+      unclear,
       estimatedMin,
       estimatedMax,
-      uncertainty: possible >= 4 ? 'HIGH' : possible >= 1 ? 'MEDIUM' : 'LOW'
+      uncertainty: unclear >= 4 ? 'HIGH' : unclear >= 1 ? 'MEDIUM' : 'LOW'
     });
 
     const saved = await record.save();

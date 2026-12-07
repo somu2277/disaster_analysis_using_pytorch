@@ -6,7 +6,7 @@ const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
 const GROQ_TIMEOUT_MS = 45000;
 const GROQ_MAX_BASE64_BYTES = 4 * 1024 * 1024;
 const DETERMINISTIC_SEED = 42;
-const DETERMINISTIC_CACHE_VERSION = 'v3-recall';
+const DETERMINISTIC_CACHE_VERSION = 'v4-clear-unclear';
 
 const MIME_TYPES = {
   '.png': 'image/png',

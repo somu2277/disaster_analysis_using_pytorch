@@ -13,7 +13,9 @@ const PersonSchema = new mongoose.Schema(
     },
     confidence: { type: Number, default: null },
     scoreIsDetectorProbability: { type: Boolean, default: false },
-    tier: { type: String, enum: ['confirmed', 'possible', 'manual', null], default: null },
+    visibility: { type: String, enum: ['clear', 'unclear', null], default: null },
+    reason: { type: String, default: '' },
+    tier: { type: String, enum: ['clear', 'unclear', 'manual', 'confirmed', 'possible', null], default: null },
     bbox: { type: [Number], default: undefined },
     bboxNorm: { type: [Number], default: undefined },
     bodyRegion: { type: String, required: true },
@@ -27,7 +29,11 @@ const DetectionBoxSchema = new mongoose.Schema(
     bbox: { type: [Number], default: [] },
     bbox_norm: { type: [Number], default: [] },
     score: { type: Number, default: null },
-    tier: { type: String, enum: ['confirmed', 'possible', 'manual'], required: true }
+    tier: { type: String, enum: ['clear', 'unclear', 'manual', 'confirmed', 'possible'], required: true },
+    tier_reason: { type: String, default: '' },
+    area_ratio: { type: Number, default: null },
+    height_ratio: { type: Number, default: null },
+    max_neighbour_iou: { type: Number, default: null }
   },
   { _id: false }
 );
@@ -66,10 +72,14 @@ const ThermalAnalysisSchema = new mongoose.Schema(
     isMocked: { type: Boolean, default: false },
     radiometric: { type: Boolean, default: false },
     peopleSummary: {
+      clear: { type: Number, default: 0 },
+      unclear: { type: Number, default: 0 },
       confirmed: { type: Number, default: 0 },
       possible: { type: Number, default: 0 },
       estimated_min: { type: Number, default: 0 },
       estimated_max: { type: Number, default: 0 },
+      runsTotalMin: { type: Number, default: null },
+      runsTotalMax: { type: Number, default: null },
       boxes: [DetectionBoxSchema],
       uncertainty: { type: String, enum: ['LOW', 'MEDIUM', 'HIGH'], default: 'MEDIUM' },
       uncertaintyReasons: { type: [String], default: [] },
@@ -82,6 +92,10 @@ const ThermalAnalysisSchema = new mongoose.Schema(
     },
     consistency: {
       runs: { type: [Number], default: [] },
+      clearRuns: { type: [Number], default: [] },
+      unclearRuns: { type: [Number], default: [] },
+      clearMedian: { type: Number, default: null },
+      unclearMedian: { type: Number, default: null },
       median: { type: Number, default: null },
       min: { type: Number, default: null },
       max: { type: Number, default: null },
@@ -90,6 +104,27 @@ const ThermalAnalysisSchema = new mongoose.Schema(
       lowConfidence: { type: Boolean, default: false },
       apiCallsUsed: { type: Number, default: 1 }
     },
+    pathComparison: {
+      compared: { type: Boolean, default: false },
+      agreed: { type: Boolean, default: true },
+      winner: { type: String, default: 'detector' },
+      detectorCounts: {
+        clear: { type: Number, default: null },
+        unclear: { type: Number, default: null },
+        total: { type: Number, default: null }
+      },
+      llmCounts: {
+        clear: { type: Number, default: null },
+        unclear: { type: Number, default: null },
+        total: { type: Number, default: null }
+      },
+      diff: {
+        clear: { type: Number, default: 0 },
+        unclear: { type: Number, default: 0 },
+        total: { type: Number, default: 0 }
+      },
+      logged: { type: Boolean, default: false }
+    },
     descriptionValidation: {
       validatedByTemplate: { type: Boolean, default: false },
       rejectedUnexpectedNumbers: { type: [String], default: [] }
@@ -97,6 +132,8 @@ const ThermalAnalysisSchema = new mongoose.Schema(
     humanReview: {
       reviewed: { type: Boolean, default: false },
       reviewedAt: { type: Date, default: null },
+      clear: { type: Number, default: null },
+      unclear: { type: Number, default: null },
       confirmed: { type: Number, default: null },
       possible: { type: Number, default: null },
       estimated_min: { type: Number, default: null },

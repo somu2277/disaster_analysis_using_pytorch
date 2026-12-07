@@ -25,6 +25,14 @@ function normalizeImagePath(rawPath) {
   return slashNormalized;
 }
 
+function normalizeVisibilityTier(tier) {
+  const val = String(tier || '').trim().toLowerCase();
+  if (val === 'confirmed') return 'clear';
+  if (val === 'possible') return 'unclear';
+  if (val === 'clear' || val === 'unclear' || val === 'manual') return val;
+  return 'unclear';
+}
+
 /**
  * Derive a thermal risk/priority level using estimated_max and uncertainty without ever allowing HIGH uncertainty -> LOW priority.
  */
@@ -33,20 +41,22 @@ function resolveThermalRiskLevel(doc, peopleSummary = null) {
   const hasDistress = people.some((p) => p.status === 'attention' || p.status === 'elevated');
 
   if (doc.humanReview?.reviewed) {
+    const revClear = doc.humanReview.clear ?? doc.humanReview.confirmed ?? 0;
+    const revUnclear = doc.humanReview.unclear ?? doc.humanReview.possible ?? 0;
     return computeThermalPriority({
-      confirmed: doc.humanReview.confirmed ?? 0,
-      possible: doc.humanReview.possible ?? 0,
-      estimatedMin: doc.humanReview.estimated_min ?? 0,
-      estimatedMax: doc.humanReview.estimated_max ?? 0,
-      uncertainty: (doc.humanReview.possible || 0) >= 4 ? 'HIGH' : (doc.humanReview.possible || 0) >= 1 ? 'MEDIUM' : 'LOW',
+      clear: revClear,
+      unclear: revUnclear,
+      estimatedMin: doc.humanReview.estimated_min ?? revClear,
+      estimatedMax: doc.humanReview.estimated_max ?? revClear + revUnclear,
+      uncertainty: revUnclear >= 4 ? 'HIGH' : revUnclear >= 1 ? 'MEDIUM' : 'LOW',
       hasDistress
     });
   }
 
   if (peopleSummary) {
     return computeThermalPriority({
-      confirmed: peopleSummary.confirmed,
-      possible: peopleSummary.possible,
+      clear: peopleSummary.clear,
+      unclear: peopleSummary.unclear,
       estimatedMin: peopleSummary.estimated_min,
       estimatedMax: peopleSummary.estimated_max,
       uncertainty: peopleSummary.uncertainty,
@@ -183,15 +193,29 @@ function summarizeThermalTemperatures(people = [], radiometric = false) {
  */
 function resolvePeopleSummary(doc, people) {
   const existing = doc.peopleSummary;
-  if (existing && (existing.estimated_max !== undefined || existing.confirmed !== undefined)) {
-    const confirmed = existing.confirmed ?? 0;
-    const possible = existing.possible ?? 0;
+  if (
+    existing &&
+    (existing.estimated_max !== undefined || existing.clear !== undefined || existing.confirmed !== undefined)
+  ) {
+    const clear = existing.clear ?? existing.confirmed ?? 0;
+    const unclear = existing.unclear ?? existing.possible ?? 0;
+    const boxes = Array.isArray(existing.boxes)
+      ? existing.boxes.map((b) => ({
+          ...b,
+          tier: normalizeVisibilityTier(b.tier || b.visibility)
+        }))
+      : [];
+
     return {
-      confirmed,
-      possible,
-      estimated_min: existing.estimated_min ?? confirmed,
-      estimated_max: existing.estimated_max ?? confirmed + possible,
-      boxes: Array.isArray(existing.boxes) ? existing.boxes : [],
+      clear,
+      unclear,
+      confirmed: clear,
+      possible: unclear,
+      estimated_min: existing.estimated_min ?? clear,
+      estimated_max: existing.estimated_max ?? clear + unclear,
+      runsTotalMin: existing.runsTotalMin ?? existing.estimated_min ?? clear,
+      runsTotalMax: existing.runsTotalMax ?? existing.estimated_max ?? clear + unclear,
+      boxes,
       uncertainty: existing.uncertainty || 'MEDIUM',
       uncertaintyReasons: Array.isArray(existing.uncertaintyReasons) ? existing.uncertaintyReasons : [],
       detector: existing.detector || 'llm-median-fallback',
@@ -205,10 +229,14 @@ function resolvePeopleSummary(doc, people) {
 
   const legacyCount = doc.peopleDetected ?? people.length ?? 0;
   return {
-    confirmed: legacyCount,
-    possible: 0,
-    estimated_min: legacyCount,
+    clear: 0,
+    unclear: legacyCount,
+    confirmed: 0,
+    possible: legacyCount,
+    estimated_min: 0,
     estimated_max: legacyCount,
+    runsTotalMin: legacyCount,
+    runsTotalMax: legacyCount,
     boxes: [],
     uncertainty: 'HIGH',
     uncertaintyReasons: ['Legacy AI vision estimate without bounding-box detector; manual check advised.'],
@@ -231,15 +259,25 @@ function serializeThermalRecord(rawDoc, options = {}) {
   const people = Array.isArray(doc.people) ? doc.people : [];
   const radiometric = Boolean(doc.radiometric);
   const peopleSummary = resolvePeopleSummary(doc, people);
+
+  const revClear = doc.humanReview?.clear ?? doc.humanReview?.confirmed ?? 0;
+  const revUnclear = doc.humanReview?.unclear ?? doc.humanReview?.possible ?? 0;
   const humanReview = doc.humanReview?.reviewed
     ? {
         reviewed: true,
         reviewedAt: doc.humanReview.reviewedAt,
-        confirmed: doc.humanReview.confirmed,
-        possible: doc.humanReview.possible,
-        estimated_min: doc.humanReview.estimated_min,
-        estimated_max: doc.humanReview.estimated_max,
-        boxes: Array.isArray(doc.humanReview.boxes) ? doc.humanReview.boxes : [],
+        clear: revClear,
+        unclear: revUnclear,
+        confirmed: revClear,
+        possible: revUnclear,
+        estimated_min: doc.humanReview.estimated_min ?? revClear,
+        estimated_max: doc.humanReview.estimated_max ?? revClear + revUnclear,
+        boxes: Array.isArray(doc.humanReview.boxes)
+          ? doc.humanReview.boxes.map((b) => ({
+              ...b,
+              tier: normalizeVisibilityTier(b.tier || b.visibility)
+            }))
+          : [],
         notes: doc.humanReview.notes || ''
       }
     : { reviewed: false };
@@ -247,6 +285,9 @@ function serializeThermalRecord(rawDoc, options = {}) {
   // Do not pass uncalibrated LLM guesses as real detector scores
   const sanitizedPeople = people.map((p) => ({
     ...p,
+    visibility: p.visibility || (p.tier ? normalizeVisibilityTier(p.tier) : 'unclear'),
+    tier: p.tier ? normalizeVisibilityTier(p.tier) : p.visibility || 'unclear',
+    reason: p.reason || p.explanation || '',
     confidence: p.scoreIsDetectorProbability ? p.confidence : null,
     temperatureAvailable: radiometric ? Boolean(p.temperatureAvailable) : false,
     temperature: radiometric && p.temperatureAvailable ? p.temperature : null
@@ -272,6 +313,7 @@ function serializeThermalRecord(rawDoc, options = {}) {
     isEstimatedByLlm: doc.isEstimatedByLlm !== undefined ? Boolean(doc.isEstimatedByLlm) : true,
     isMocked: Boolean(doc.isMocked),
     consistency: doc.consistency || null,
+    pathComparison: doc.pathComparison || null,
     descriptionValidation: doc.descriptionValidation || null,
     overallStatus: doc.overallStatus || 'normal',
     riskLevel: resolveThermalRiskLevel(doc, peopleSummary),

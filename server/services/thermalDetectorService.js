@@ -74,6 +74,14 @@ async function callPythonDetector(imagePath) {
   }
 }
 
+function normalizeBoxTier(tier) {
+  const val = String(tier || '').trim().toLowerCase();
+  if (val === 'confirmed') return 'clear';
+  if (val === 'possible') return 'unclear';
+  if (val === 'clear' || val === 'unclear' || val === 'manual') return val;
+  return 'unclear';
+}
+
 /**
  * Ask Gemini/Groq (temperature 0) strictly for a 2-3 sentence description + recommendations
  * based ONLY on the verified detector JSON. Never passes raw guessing freedom.
@@ -82,8 +90,8 @@ async function summarizeDetectorOutputWithLlm(detectorJson) {
   const prompt = [
     'Write 2 to 3 concise sentences summarizing this disaster thermal detection JSON for emergency responders, plus up to 4 operational recommendations.',
     'STRICT RULES:',
-    '1. ONLY cite numbers that explicitly appear in the JSON below (confirmed, possible, estimated_min, estimated_max). Never invent any other number, count, percentage, or temperature.',
-    '2. Do NOT change the detector counts or add confidence numbers.',
+    '1. ONLY cite numbers that explicitly appear in the JSON below (clear, unclear, estimated_min, estimated_max). Never invent any other number, count, percentage, or temperature.',
+    '2. Refer to counts as "clearly visible" and "unclear / partly visible" matching clear and unclear. Do NOT change the detector counts or add confidence numbers.',
     '3. If radiometric is false, explicitly state that temperature is not measurable from this colour-mapped image.',
     '',
     `DETECTOR JSON: ${JSON.stringify(detectorJson)}`
@@ -166,43 +174,103 @@ async function summarizeDetectorOutputWithLlm(detectorJson) {
 }
 
 /**
+ * Compare trained-detector and LLM-fallback counts when both are evaluated on the same image.
+ * Always keeps the detector result and logs any disagreement cleanly.
+ */
+function reconcileDetectorAndLlmResults(detectorResult, llmResult, logger = console) {
+  if (!detectorResult || !llmResult) {
+    return detectorResult;
+  }
+
+  const detClear = Number(detectorResult.peopleSummary?.clear ?? detectorResult.clear ?? 0);
+  const detUnclear = Number(detectorResult.peopleSummary?.unclear ?? detectorResult.unclear ?? 0);
+  const detTotal = detClear + detUnclear;
+
+  const llmClear = Number(llmResult.peopleSummary?.clear ?? llmResult.clearCount ?? 0);
+  const llmUnclear = Number(llmResult.peopleSummary?.unclear ?? llmResult.unclearCount ?? 0);
+  const llmTotal = llmClear + llmUnclear;
+
+  const diff = {
+    clear: detClear - llmClear,
+    unclear: detUnclear - llmUnclear,
+    total: detTotal - llmTotal
+  };
+  const agreed = diff.clear === 0 && diff.unclear === 0 && diff.total === 0;
+
+  if (!agreed && logger && typeof logger.warn === 'function') {
+    logger.warn(
+      `[Detector vs LLM Disagreement] Keeping detector result: detector(clear=${detClear}, unclear=${detUnclear}, total=${detTotal}) vs llm(clear=${llmClear}, unclear=${llmUnclear}, total=${llmTotal}) | diff(clear=${diff.clear}, unclear=${diff.unclear}, total=${diff.total})`
+    );
+  }
+
+  return {
+    ...detectorResult,
+    pathComparison: {
+      compared: true,
+      agreed,
+      winner: 'detector',
+      detectorCounts: { clear: detClear, unclear: detUnclear, total: detTotal },
+      llmCounts: { clear: llmClear, unclear: llmUnclear, total: llmTotal },
+      diff,
+      logged: !agreed
+    }
+  };
+}
+
+/**
  * Run validated thermal analysis (Mode A: trained Python detector -> Mode B: N-run LLM median fallback).
  */
-async function analyzeThermalPipeline(imagePath) {
+async function analyzeThermalPipeline(imagePath, options = {}) {
   const startedAt = Date.now();
+  const callDetector = options.callDetectorFn || callPythonDetector;
+  const analyzeFallback = options.analyzeFallbackFn || geminiThermalService.analyzeThermal;
+  const summarizeWithLlm = options.summarizeDetectorFn || summarizeDetectorOutputWithLlm;
+  const logger = options.logger || console;
+
   let detectorPayload = null;
   let detectorError = null;
 
-  if (process.env.DETECTOR_SERVICE_URL) {
+  if (options.callDetectorFn || process.env.DETECTOR_SERVICE_URL) {
     try {
-      detectorPayload = await callPythonDetector(imagePath);
+      detectorPayload = await callDetector(imagePath);
     } catch (err) {
       detectorError = err.message;
-      console.warn('External Python YOLOv8 detector unavailable, using LLM-median fallback:', err.message);
+      logger.warn('External Python YOLOv8 detector unavailable, using LLM-median fallback:', err.message);
     }
   }
 
   // MODE A: Authentic PyTorch YOLOv8 Detector
   if (detectorPayload) {
     const p = detectorPayload.people;
-    const confirmed = Math.max(0, Number(p.confirmed) || 0);
-    const possible = Math.max(0, Number(p.possible) || 0);
-    const estMin = Number.isFinite(Number(p.estimated_min)) ? Number(p.estimated_min) : confirmed;
-    const estMax = Number.isFinite(Number(p.estimated_max)) ? Number(p.estimated_max) : confirmed + possible;
+    const normalizedBoxes = (Array.isArray(p.boxes) ? p.boxes : []).map((box) => {
+      const tier = normalizeBoxTier(box.tier || box.visibility);
+      return {
+        ...box,
+        tier,
+        visibility: tier
+      };
+    });
+
+    const clear = normalizedBoxes.filter((b) => b.tier === 'clear').length;
+    const unclear = normalizedBoxes.filter((b) => b.tier === 'unclear').length;
+    const estMin = clear;
+    const estMax = clear + unclear;
     const uncertainty = ['LOW', 'MEDIUM', 'HIGH'].includes(p.uncertainty) ? p.uncertainty : 'MEDIUM';
     const radiometric = Boolean(detectorPayload.radiometric);
 
     const priority = computeThermalPriority({
-      confirmed,
-      possible,
+      clear,
+      unclear,
       estimatedMin: estMin,
       estimatedMax: estMax,
       uncertainty
     });
 
     const summaryInput = {
-      confirmed,
-      possible,
+      clear,
+      unclear,
+      confirmed: clear,
+      possible: unclear,
       estimated_min: estMin,
       estimated_max: estMax,
       uncertainty,
@@ -211,7 +279,7 @@ async function analyzeThermalPipeline(imagePath) {
       radiometric
     };
 
-    const llmNarrative = await summarizeDetectorOutputWithLlm(summaryInput);
+    const llmNarrative = await summarizeWithLlm(summaryInput);
     const check = llmNarrative
       ? validateDescriptionNumbers(llmNarrative.description, summaryInput)
       : { valid: false, unexpectedNumbers: ['unavailable'] };
@@ -219,32 +287,34 @@ async function analyzeThermalPipeline(imagePath) {
     const safeSummary = buildDeterministicThermalSummary(summaryInput);
     const aiExplanation = check.valid ? llmNarrative.description : safeSummary;
 
-    const peopleList = p.boxes.map((box, index) => ({
+    const peopleList = normalizedBoxes.map((box, index) => ({
       id: index + 1,
       temperature: null,
       temperatureAvailable: false,
-      status: box.tier === 'confirmed' ? 'detected' : 'possible',
+      visibility: box.tier,
+      status: box.tier === 'clear' ? 'detected' : 'possible',
       confidence: typeof box.score === 'number' ? box.score : null,
       scoreIsDetectorProbability: true,
       tier: box.tier,
       bbox: box.bbox,
       bboxNorm: box.bbox_norm,
-      bodyRegion: 'full-body detection',
-      explanation: `YOLOv8 ${box.tier} person detection (detector score ${(Number(box.score || 0) * 100).toFixed(1)}%).`
+      bodyRegion: box.tier === 'clear' ? 'full-body detection' : 'small, cut-off, or overlapping detection',
+      reason: box.tier_reason || (box.tier === 'clear' ? 'clear_body_shape' : 'score_or_overlap_unclear'),
+      explanation: `YOLOv8 ${box.tier} person detection (detector score ${(Number(box.score || 0) * 100).toFixed(1)}%; ${box.tier_reason || box.tier}).`
     }));
 
     const defaultRecs =
-      uncertainty === 'HIGH' || uncertainty === 'MEDIUM'
+      unclear > 0 || uncertainty === 'HIGH' || uncertainty === 'MEDIUM'
         ? [
-            'Manually review numbered dashed boxes ("possible" detections) before dispatching rescue teams.',
-            'Treat upper-bound estimate as minimum staging capacity until visual verification completes.'
+            'Unclear detections need manual verification before dispatching rescue.',
+            'Treat estimated total upper bound (clear + unclear) as staging capacity until dashed boxes are checked.'
           ]
         : ['Confirm clear visual access paths around detected individuals.', 'Verify thermal equipment calibration if spot temperatures are needed.'];
 
-    return {
+    const detectorResult = {
       peopleDetected: estMax,
       people: peopleList,
-      overallStatus: uncertainty === 'LOW' ? 'detected' : 'verify_manually',
+      overallStatus: uncertainty === 'LOW' && unclear === 0 ? 'detected' : 'verify_manually',
       riskLevel: priority,
       confidenceScore: null, // Never aggregate fake single-number headline; per-box detector scores are in boxes[]
       aiExplanation,
@@ -256,11 +326,15 @@ async function analyzeThermalPipeline(imagePath) {
       isEstimatedByLlm: false,
       isMocked: Boolean(detectorPayload.is_mocked),
       peopleSummary: {
-        confirmed,
-        possible,
+        clear,
+        unclear,
+        confirmed: clear,
+        possible: unclear,
         estimated_min: estMin,
         estimated_max: estMax,
-        boxes: p.boxes,
+        runsTotalMin: estMax,
+        runsTotalMax: estMax,
+        boxes: normalizedBoxes,
         uncertainty,
         uncertaintyReasons: Array.isArray(p.uncertainty_reasons) ? p.uncertainty_reasons : [],
         detector: p.detector,
@@ -272,8 +346,12 @@ async function analyzeThermalPipeline(imagePath) {
       },
       consistency: {
         runs: [estMax],
+        clearRuns: [clear],
+        unclearRuns: [unclear],
+        clearMedian: clear,
+        unclearMedian: unclear,
         median: estMax,
-        min: estMin,
+        min: estMax,
         max: estMax,
         stdDev: 0,
         agreementScore: 1,
@@ -290,46 +368,79 @@ async function analyzeThermalPipeline(imagePath) {
         processingTimeMs: Date.now() - startedAt
       }
     };
+
+    const shouldCompareWithLlm =
+      Boolean(options.llmResult) ||
+      Boolean(options.compareWithLlm) ||
+      String(process.env.LOG_DETECTOR_LLM_DISAGREEMENT || '').toLowerCase() === 'true';
+
+    if (shouldCompareWithLlm) {
+      let llmBaseline = options.llmResult || null;
+      if (!llmBaseline) {
+        try {
+          const singleLlmRun = await analyzeFallback(imagePath);
+          llmBaseline = {
+            clearCount: singleLlmRun.clearCount,
+            unclearCount: singleLlmRun.unclearCount
+          };
+        } catch (compErr) {
+          logger.warn('Detector vs LLM comparison skipped because fallback failed:', compErr.message);
+        }
+      }
+      if (llmBaseline) {
+        return reconcileDetectorAndLlmResults(detectorResult, llmBaseline, logger);
+      }
+    }
+
+    return detectorResult;
   }
 
   // MODE B: Labelled LLM Self-Consistency Fallback (runs N=3 in PARALLEL by default)
   const runCount = getConsistencyRunCount();
   const runResults = await Promise.all(
-    Array.from({ length: runCount }, () => geminiThermalService.analyzeThermal(imagePath))
+    Array.from({ length: runCount }, () => analyzeFallback(imagePath))
   );
 
-  const rawCounts = runResults.map((r) => Number(r.peopleDetected) || 0);
-  const stats = summarizeRuns(rawCounts);
+  const clearRaw = runResults.map((r) => Number(r.clearCount) || 0);
+  const unclearRaw = runResults.map((r) => Number(r.unclearCount) || 0);
+  const totalRaw = runResults.map((r) => (Number(r.clearCount) || 0) + (Number(r.unclearCount) || 0));
 
-  // Choose representative run closest to median
-  const medianInt = Math.round(stats.median);
+  const clearStats = summarizeRuns(clearRaw);
+  const unclearStats = summarizeRuns(unclearRaw);
+  const totalStats = summarizeRuns(totalRaw);
+
+  // Median of clearCount and unclearCount computed separately
+  const clear = Math.round(clearStats.median);
+  const unclear = Math.round(unclearStats.median);
+  const estMin = clear;
+  const estMax = clear + unclear;
+
+  // Choose representative run closest to (clearMedian, unclearMedian)
   let representative = runResults[0];
   let bestDist = Infinity;
   for (const r of runResults) {
-    const dist = Math.abs((Number(r.peopleDetected) || 0) - stats.median);
+    const dist =
+      Math.abs((Number(r.clearCount) || 0) - clearStats.median) +
+      Math.abs((Number(r.unclearCount) || 0) - unclearStats.median);
     if (dist < bestDist) {
       bestDist = dist;
       representative = r;
     }
   }
 
-  const confirmed = medianInt;
-  const estMin = Math.min(medianInt, stats.max);
-  const estMax = Math.max(estMin, stats.max);
-  const possible = Math.max(0, estMax - confirmed);
-
+  const lowConfidence = totalStats.lowConfidence || clearStats.lowConfidence || unclearStats.lowConfidence;
   // LLM boxless counts never claim LOW uncertainty because small background figures can be missed
-  const uncertainty = stats.lowConfidence ? 'HIGH' : 'MEDIUM';
+  const uncertainty = lowConfidence ? 'HIGH' : 'MEDIUM';
   const uncertaintyReasons = [];
-  if (stats.lowConfidence) {
+  if (lowConfidence) {
     uncertaintyReasons.push(
-      `Self-consistency spread is large across ${stats.count} runs (min=${stats.min}, max=${stats.max}, std=${stats.stdDev}).`
+      `Self-consistency spread is large across ${totalStats.count} runs (total min=${totalStats.min}, max=${totalStats.max}, std=${totalStats.stdDev}).`
     );
   }
   if (detectorError) {
-    uncertaintyReasons.push(`Python YOLOv8 detector unavailable (${detectorError}); showing AI vision estimate.`);
+    uncertaintyReasons.push(`Python YOLOv8 detector unavailable (${detectorError}); Estimated by AI vision model, may vary.`);
   } else {
-    uncertaintyReasons.push('Estimated by AI vision model without bounding-box object detector (may vary).');
+    uncertaintyReasons.push('Estimated by AI vision model, may vary (no bounding-box object detector active).');
   }
 
   const hasDistress = runResults.some((r) =>
@@ -337,8 +448,8 @@ async function analyzeThermalPipeline(imagePath) {
   );
 
   const priority = computeThermalPriority({
-    confirmed,
-    possible,
+    clear,
+    unclear,
     estimatedMin: estMin,
     estimatedMax: estMax,
     uncertainty,
@@ -346,20 +457,29 @@ async function analyzeThermalPipeline(imagePath) {
   });
 
   // Never display LLM-invented probabilities or fake temperatures for non-radiometric uploads
-  const sanitizedPeople = (representative.people || []).map((person, index) => ({
-    id: person.id || index + 1,
-    temperature: null,
-    temperatureAvailable: false,
-    status: person.status || 'unknown',
-    confidence: null,
-    scoreIsDetectorProbability: false,
-    bodyRegion: person.bodyRegion || 'visible silhouette',
-    explanation: person.explanation || 'AI vision estimate (no calibrated bounding box).'
-  }));
+  const sanitizedPeople = (representative.people || []).map((person, index) => {
+    const visibility = normalizeBoxTier(person.visibility || person.tier);
+    const reasonText = person.reason || person.explanation || 'AI vision estimate (no calibrated bounding box).';
+    return {
+      id: person.id || index + 1,
+      visibility,
+      tier: visibility,
+      reason: reasonText,
+      temperature: null,
+      temperatureAvailable: false,
+      status: person.status || 'unknown',
+      confidence: null,
+      scoreIsDetectorProbability: false,
+      bodyRegion: person.bodyRegion || 'visible silhouette',
+      explanation: reasonText
+    };
+  });
 
   const summaryInput = {
-    confirmed,
-    possible,
+    clear,
+    unclear,
+    confirmed: clear,
+    possible: unclear,
     estimated_min: estMin,
     estimated_max: estMax,
     uncertainty,
@@ -381,17 +501,21 @@ async function analyzeThermalPipeline(imagePath) {
     aiExplanation,
     recommendations: representative.recommendations?.length
       ? representative.recommendations
-      : ['Verify crowd count manually before dispatch; AI vision estimates omit small background figures.'],
+      : ['Unclear detections need manual verification before dispatching rescue.'],
     radiometric: false,
     detectorMode: 'llm_vision_median_fallback',
     isBaseline: false,
     isEstimatedByLlm: true,
     isMocked: false,
     peopleSummary: {
-      confirmed,
-      possible,
+      clear,
+      unclear,
+      confirmed: clear,
+      possible: unclear,
       estimated_min: estMin,
       estimated_max: estMax,
+      runsTotalMin: totalStats.min,
+      runsTotalMax: totalStats.max,
       boxes: [],
       uncertainty,
       uncertaintyReasons,
@@ -403,14 +527,18 @@ async function analyzeThermalPipeline(imagePath) {
       imageHeight: null
     },
     consistency: {
-      runs: stats.runs,
-      median: stats.median,
-      min: stats.min,
-      max: stats.max,
-      stdDev: stats.stdDev,
-      agreementScore: stats.agreementScore,
-      lowConfidence: stats.lowConfidence,
-      apiCallsUsed: stats.count
+      runs: totalStats.runs,
+      clearRuns: clearStats.runs,
+      unclearRuns: unclearStats.runs,
+      clearMedian: clearStats.median,
+      unclearMedian: unclearStats.median,
+      median: totalStats.median,
+      min: totalStats.min,
+      max: totalStats.max,
+      stdDev: totalStats.stdDev,
+      agreementScore: totalStats.agreementScore,
+      lowConfidence,
+      apiCallsUsed: totalStats.count
     },
     descriptionValidation: {
       validatedByTemplate: !numberCheck.valid,
@@ -418,7 +546,7 @@ async function analyzeThermalPipeline(imagePath) {
     },
     _meta: {
       provider: representative._meta?.provider || 'gemini',
-      model: `${representative._meta?.model || 'gemini'} (N=${stats.count} median fallback)`,
+      model: `${representative._meta?.model || 'gemini'} (N=${totalStats.count} median fallback)`,
       processingTimeMs: Date.now() - startedAt
     }
   };
@@ -428,5 +556,7 @@ module.exports = {
   getConsistencyRunCount,
   analyzeThermalPipeline,
   callPythonDetector,
-  summarizeDetectorOutputWithLlm
+  summarizeDetectorOutputWithLlm,
+  reconcileDetectorAndLlmResults,
+  normalizeBoxTier
 };

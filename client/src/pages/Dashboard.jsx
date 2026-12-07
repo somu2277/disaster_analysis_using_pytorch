@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Activity,
@@ -19,6 +19,7 @@ import KpiCard from '../components/ui/KpiCard';
 import StatusBadge from '../components/ui/StatusBadge';
 import SafeImage from '../components/shared/SafeImage';
 import ImageComparison from '../components/shared/ImageComparison';
+import VisibilityTooltip from '../components/shared/VisibilityTooltip';
 import { EmptyState, ErrorState } from '../components/ui/StateComponents';
 import {
   formatPeopleHeadline,
@@ -41,49 +42,53 @@ const formatDateTime = (dateString) => {
 };
 
 const Dashboard = () => {
-  const [payload, setPayload] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  const [lastRefreshedAt, setLastRefreshedAt] = useState(null);
-  const abortRef = useRef(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [dataState, setDataState] = useState({
+    tick: -1,
+    payload: null,
+    error: null,
+    lastRefreshedAt: null
+  });
   const navigate = useNavigate();
 
-  const fetchLatestDashboard = useCallback(async () => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const { data } = await getDashboardLatest(controller.signal);
-      if (!controller.signal.aborted) {
-        setPayload(data);
-        setLastRefreshedAt(new Date());
-      }
-    } catch (err) {
-      const msg = extractApiErrorMessage(err, 'Failed to load current analysis overview.');
-      if (msg && !controller.signal.aborted) {
-        setError(msg);
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        setLoading(false);
-      }
-    }
-  }, []);
+  const handleRefresh = () => {
+    setRefreshTick((c) => c + 1);
+  };
 
   useEffect(() => {
-    fetchLatestDashboard();
+    const controller = new AbortController();
+
+    getDashboardLatest(controller.signal)
+      .then(({ data }) => {
+        if (!controller.signal.aborted) {
+          setDataState({
+            tick: refreshTick,
+            payload: data,
+            error: null,
+            lastRefreshedAt: new Date()
+          });
+        }
+      })
+      .catch((err) => {
+        const msg = extractApiErrorMessage(err, 'Failed to load current analysis overview.');
+        if (msg && !controller.signal.aborted) {
+          setDataState((prev) => ({
+            ...prev,
+            tick: refreshTick,
+            error: msg
+          }));
+        }
+      });
+
     return () => {
-      if (abortRef.current) {
-        abortRef.current.abort();
-      }
+      controller.abort();
     };
-  }, [fetchLatestDashboard]);
+  }, [refreshTick]);
+
+  const loading = dataState.tick !== refreshTick;
+  const payload = dataState.payload;
+  const error = dataState.tick === refreshTick ? dataState.error : null;
+  const lastRefreshedAt = dataState.lastRefreshedAt;
 
   const latestThermal = payload?.latestThermal || null;
   const latestDamage = payload?.latestDamage || null;
@@ -101,7 +106,7 @@ const Dashboard = () => {
       </div>
       <button
         type="button"
-        onClick={fetchLatestDashboard}
+        onClick={handleRefresh}
         disabled={loading}
         className="p-2 bg-bg-charcoal border border-border-dark hover:bg-bg-surface rounded-md transition-colors text-text-sec hover:text-text-main disabled:opacity-50"
         title="Refresh Latest Analyses"
@@ -121,7 +126,7 @@ const Dashboard = () => {
       />
 
       {error ? (
-        <ErrorState message={error} onRetry={fetchLatestDashboard} />
+        <ErrorState message={error} onRetry={handleRefresh} />
       ) : (
         <>
           {/* C. Current System Overview */}
@@ -135,7 +140,7 @@ const Dashboard = () => {
                 value={latestThermal ? latestThermal.riskLevel : 'No Scans'}
                 subtitle={
                   latestThermal
-                    ? `Est. ${thermalSummary.estimatedMin}–${thermalSummary.estimatedMax} people • ${thermalSummary.uncertainty} uncertainty`
+                    ? `Clearly visible: ${thermalSummary.clear} | Unclear: ${thermalSummary.unclear} (est. ${thermalSummary.estimatedMin} to ${thermalSummary.estimatedMax}) • ${thermalSummary.uncertainty} uncertainty`
                     : 'Run a thermal analysis'
                 }
                 icon={Activity}
@@ -250,8 +255,9 @@ const Dashboard = () => {
                       <div className="bg-bg-deep border border-border-dark rounded-md p-3">
                         <div className="flex items-center gap-1.5 text-[11px] text-text-muted uppercase tracking-wider mb-1">
                           <Users className="w-3.5 h-3.5 text-brand" /> People Estimate
+                          <VisibilityTooltip />
                         </div>
-                        <div className="text-[14px] font-bold text-text-main tabular-nums leading-snug">
+                        <div className="text-[13px] font-bold text-text-main tabular-nums leading-snug">
                           {formatPeopleHeadline(thermalSummary)}
                         </div>
                       </div>

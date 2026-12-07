@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Search,
@@ -70,19 +70,18 @@ const History = () => {
   const currentPage = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
   const urlSearch = searchParams.get('search') || '';
 
-  const [searchInput, setSearchInput] = useState(urlSearch);
-  const [records, setRecords] = useState([]);
-  const [counts, setCounts] = useState({ all: 0, thermal: 0, damage: 0 });
-  const [pagination, setPagination] = useState({ total: 0, page: 1, totalPages: 1 });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [searchDraft, setSearchDraft] = useState({ url: urlSearch, value: urlSearch });
+  const searchInput = searchDraft.url === urlSearch ? searchDraft.value : urlSearch;
+  const [refreshTick, setRefreshTick] = useState(0);
 
-  const abortRef = useRef(null);
-
-  // Sync local search input when URL changes via navigation
-  useEffect(() => {
-    setSearchInput(urlSearch);
-  }, [urlSearch]);
+  const requestKey = `${activeFilter}|${urlSearch}|${startDate}|${endDate}|${sortOrder}|${currentPage}|${refreshTick}`;
+  const [historyState, setHistoryState] = useState({
+    key: null,
+    records: [],
+    counts: { all: 0, thermal: 0, damage: 0 },
+    pagination: { total: 0, page: 1, totalPages: 1 },
+    error: null
+  });
 
   // Debounce search text into URL query parameters
   useEffect(() => {
@@ -114,63 +113,65 @@ const History = () => {
   };
 
   const clearAllFilters = () => {
-    setSearchInput('');
+    setSearchDraft({ url: '', value: '' });
     setSearchParams({}, { replace: true });
   };
 
-  const fetchHistory = useCallback(async () => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const { data } = await getHistoryRecords(
-        {
-          type: activeFilter,
-          search: urlSearch || undefined,
-          startDate: startDate || undefined,
-          endDate: endDate || undefined,
-          sort: sortOrder,
-          page: currentPage,
-          limit: 9
-        },
-        controller.signal
-      );
-
-      if (!controller.signal.aborted) {
-        setRecords(Array.isArray(data?.records) ? data.records : []);
-        setCounts(data?.counts || { all: 0, thermal: 0, damage: 0 });
-        setPagination({
-          total: data?.total ?? 0,
-          page: data?.page ?? 1,
-          totalPages: data?.totalPages ?? 1
-        });
-      }
-    } catch (err) {
-      const msg = extractApiErrorMessage(err, 'Failed to load analysis history records.');
-      if (msg && !controller.signal.aborted) {
-        setError(msg);
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        setLoading(false);
-      }
-    }
-  }, [activeFilter, urlSearch, startDate, endDate, sortOrder, currentPage]);
+  const handleRetry = () => {
+    setRefreshTick((c) => c + 1);
+  };
 
   useEffect(() => {
-    fetchHistory();
+    const controller = new AbortController();
+
+    getHistoryRecords(
+      {
+        type: activeFilter,
+        search: urlSearch || undefined,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        sort: sortOrder,
+        page: currentPage,
+        limit: 9
+      },
+      controller.signal
+    )
+      .then(({ data }) => {
+        if (!controller.signal.aborted) {
+          setHistoryState({
+            key: requestKey,
+            records: Array.isArray(data?.records) ? data.records : [],
+            counts: data?.counts || { all: 0, thermal: 0, damage: 0 },
+            pagination: {
+              total: data?.total ?? 0,
+              page: data?.page ?? 1,
+              totalPages: data?.totalPages ?? 1
+            },
+            error: null
+          });
+        }
+      })
+      .catch((err) => {
+        const msg = extractApiErrorMessage(err, 'Failed to load analysis history records.');
+        if (msg && !controller.signal.aborted) {
+          setHistoryState((prev) => ({
+            ...prev,
+            key: requestKey,
+            error: msg
+          }));
+        }
+      });
+
     return () => {
-      if (abortRef.current) {
-        abortRef.current.abort();
-      }
+      controller.abort();
     };
-  }, [fetchHistory]);
+  }, [activeFilter, urlSearch, startDate, endDate, sortOrder, currentPage, requestKey]);
+
+  const loading = historyState.key !== requestKey;
+  const records = historyState.records;
+  const counts = historyState.counts;
+  const pagination = historyState.pagination;
+  const error = historyState.key === requestKey ? historyState.error : null;
 
   const hasActiveFilters = Boolean(activeFilter !== 'all' || urlSearch || startDate || endDate || sortOrder !== 'newest');
   const currentQueryString = searchParams.toString() ? `?${searchParams.toString()}` : '';
@@ -206,7 +207,7 @@ const History = () => {
                 type="text"
                 placeholder="Search by ID, date, or summary..."
                 value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                onChange={(e) => setSearchDraft({ url: urlSearch, value: e.target.value })}
                 aria-label="Search analysis history by ID or date"
                 className="w-full bg-bg-deep border border-border-dark rounded-md py-2 pl-9 pr-3 text-[13px] text-text-main placeholder:text-text-muted focus:outline-none focus:border-brand transition-colors"
               />
@@ -271,7 +272,7 @@ const History = () => {
       {loading ? (
         <HistorySkeletonGrid />
       ) : error ? (
-        <ErrorState message={error} onRetry={fetchHistory} />
+        <ErrorState message={error} onRetry={handleRetry} />
       ) : records.length === 0 ? (
         <div className="bg-bg-charcoal border border-border-dark rounded-lg">
           <EmptyState

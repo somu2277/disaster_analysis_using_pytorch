@@ -8,6 +8,7 @@ import UploadPanel from '../components/ui/UploadPanel';
 import StatusBadge from '../components/ui/StatusBadge';
 import HonestyBanners from '../components/shared/HonestyBanners';
 import ThermalReviewSection from '../components/shared/ThermalReviewSection';
+import VisibilityTooltip from '../components/shared/VisibilityTooltip';
 import { ErrorState } from '../components/ui/StateComponents';
 import {
   formatPeopleHeadline,
@@ -175,12 +176,18 @@ const ThermalDetection = () => {
                       <Users className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="text-[11px] font-semibold text-text-sec uppercase tracking-wider">
+                      <div className="text-[11px] font-semibold text-text-sec uppercase tracking-wider inline-flex items-center gap-1.5">
                         People Estimate {summary.humanReviewed ? '(Human Verified)' : ''}
+                        <VisibilityTooltip />
                       </div>
-                      <div className="text-[20px] sm:text-[22px] font-bold text-text-main leading-snug mt-0.5 tabular-nums">
+                      <div className="text-[18px] sm:text-[20px] font-bold text-text-main leading-snug mt-0.5 tabular-nums">
                         {formatPeopleHeadline(summary)}
                       </div>
+                      {summary.isEstimatedByLlm && result.consistency?.runs?.length > 1 && (
+                        <div className="text-[11px] text-text-muted mt-1 tabular-nums">
+                          Estimated by AI vision model, may vary • Run totals min {result.consistency.min} to max {result.consistency.max} across {result.consistency.runs.length} runs
+                        </div>
+                      )}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">

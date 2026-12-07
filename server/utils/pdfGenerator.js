@@ -70,10 +70,14 @@ function buildReportLines(record) {
 
   if (isThermal) {
     const pSummary = record.peopleSummary || {};
+    const clear = pSummary.clear ?? pSummary.confirmed ?? 0;
+    const unclear = pSummary.unclear ?? pSummary.possible ?? 0;
+    const estMin = pSummary.estimated_min ?? clear;
+    const estMax = pSummary.estimated_max ?? clear + unclear;
     addHeading('Thermal Detection Summary');
     addField(
       'People Estimate',
-      `${pSummary.confirmed ?? 0} confirmed + ${pSummary.possible ?? 0} possible (est. ${pSummary.estimated_min ?? 0} to ${pSummary.estimated_max ?? record.peopleDetected ?? 0})`
+      `Clearly visible: ${clear} | Unclear / partly visible: ${unclear} | Estimated total: ${estMin} to ${estMax}`
     );
     addField('Uncertainty', pSummary.uncertainty || 'MEDIUM');
     addField('Priority Level', record.riskLevel || 'UNKNOWN');
@@ -81,10 +85,18 @@ function buildReportLines(record) {
       'Detector Source',
       `${pSummary.detector || 'llm-median-fallback'} (${record.detectorMode === 'trained_detector' ? 'Trained object detector' : 'Estimated by AI vision model, may vary'})`
     );
+    if (record.consistency && Array.isArray(record.consistency.runs) && record.consistency.runs.length > 1) {
+      addField(
+        'Multi-Run Total Range',
+        `Min ${record.consistency.min} to Max ${record.consistency.max} across ${record.consistency.runs.length} parallel runs`
+      );
+    }
     if (record.humanReview?.reviewed) {
+      const revClear = record.humanReview.clear ?? record.humanReview.confirmed ?? 0;
+      const revUnclear = record.humanReview.unclear ?? record.humanReview.possible ?? 0;
       addField(
         'Human Review (Edited)',
-        `${record.humanReview.confirmed} confirmed + ${record.humanReview.possible} possible (est. ${record.humanReview.estimated_min} to ${record.humanReview.estimated_max})`
+        `Clearly visible: ${revClear} | Unclear / partly visible: ${revUnclear} | Estimated total: ${record.humanReview.estimated_min ?? revClear} to ${record.humanReview.estimated_max ?? revClear + revUnclear}`
       );
     }
     addField(
@@ -111,13 +123,13 @@ function buildReportLines(record) {
         const tempStr = record.radiometric && person.temperatureAvailable ? `${person.temperature} C` : 'Not measurable';
         const confStr = person.scoreIsDetectorProbability && typeof person.confidence === 'number'
           ? `${Math.round(person.confidence * 100)}%`
-          : 'N/A (LLM estimate)';
+          : 'AI estimate';
         addField(
           `Person ${person.id}`,
-          `Tier=${person.tier || person.status}, Temp=${tempStr}, DetectorScore=${confStr}`
+          `Visibility=${person.visibility || person.tier || person.status}, Temp=${tempStr}, Score=${confStr}`
         );
-        if (person.explanation) {
-          addParagraph(`  Details: ${person.explanation}`);
+        if (person.reason || person.explanation) {
+          addParagraph(`  Reason: ${person.reason || person.explanation}`);
         }
       });
     }

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Eye } from 'lucide-react';
 import StatusBadge from '../ui/StatusBadge';
+import { formatPeopleHeadline, getEffectiveThermalSummary } from '../../utils/thermalDisplay';
 
 const RecentAnalysisTable = ({ data, onRowClick }) => {
   const formatDate = (dateString) => {
@@ -27,14 +28,16 @@ const RecentAnalysisTable = ({ data, onRowClick }) => {
               const isThermal = item._type === 'thermal' || item.peopleDetected !== undefined;
               const typeLabel = isThermal ? 'Thermal' : 'Building Damage';
               const resultText = isThermal
-                ? `${item.peopleDetected} people detected`
+                ? formatPeopleHeadline(getEffectiveThermalSummary(item))
                 : `${item.damagedBuildings} / ${item.totalBuildings} damaged`;
 
               return (
                 <tr
                   key={item._id}
                   className="hover:bg-brand/5 transition-colors group cursor-pointer"
-                  onClick={() => onRowClick && onRowClick(item, isThermal ? 'thermal' : 'damage')}
+                  onClick={() => {
+                    if (onRowClick) onRowClick(item, isThermal ? 'thermal' : 'damage');
+                  }}
                 >
                   <td className="px-5 py-3">
                     <span
@@ -59,7 +62,7 @@ const RecentAnalysisTable = ({ data, onRowClick }) => {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onRowClick && onRowClick(item, isThermal ? 'thermal' : 'damage');
+                        if (onRowClick) onRowClick(item, isThermal ? 'thermal' : 'damage');
                       }}
                       className="text-text-muted group-hover:text-brand transition-colors inline-flex items-center gap-1.5 ml-auto text-[13px] font-medium"
                     >
@@ -79,13 +82,15 @@ const RecentAnalysisTable = ({ data, onRowClick }) => {
           const isThermal = item._type === 'thermal' || item.peopleDetected !== undefined;
           const typeLabel = isThermal ? 'Thermal' : 'Building Damage';
           const resultText = isThermal
-            ? `${item.peopleDetected} people detected`
+            ? formatPeopleHeadline(getEffectiveThermalSummary(item))
             : `${item.damagedBuildings} / ${item.totalBuildings} damaged`;
 
           return (
             <div
               key={item._id}
-              onClick={() => onRowClick && onRowClick(item, isThermal ? 'thermal' : 'damage')}
+              onClick={() => {
+                if (onRowClick) onRowClick(item, isThermal ? 'thermal' : 'damage');
+              }}
               className="bg-bg-charcoal border border-border-dark rounded-lg p-4 space-y-3 active:border-brand transition-colors cursor-pointer"
             >
               <div className="flex items-center justify-between gap-2">

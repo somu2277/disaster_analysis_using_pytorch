@@ -11,8 +11,10 @@ const NAV_ITEMS = [
 
 const MainLayout = ({ children }) => {
   const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'light');
-  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [openMenuRoute, setOpenMenuRoute] = useState(null);
   const location = useLocation();
+  const routeKey = `${location.pathname}${location.search}`;
+  const isMobileMenuOpen = openMenuRoute === routeKey;
 
   useEffect(() => {
     if (theme === 'dark') {
@@ -24,14 +26,10 @@ const MainLayout = ({ children }) => {
   }, [theme]);
 
   useEffect(() => {
-    setIsMobileMenuOpen(false);
-  }, [location.pathname, location.search]);
-
-  useEffect(() => {
     if (!isMobileMenuOpen) return undefined;
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') {
-        setIsMobileMenuOpen(false);
+        setOpenMenuRoute(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -103,7 +101,7 @@ const MainLayout = ({ children }) => {
 
               <button
                 type="button"
-                onClick={() => setIsMobileMenuOpen((prev) => !prev)}
+                onClick={() => setOpenMenuRoute((prev) => (prev === routeKey ? null : routeKey))}
                 className="lg:hidden text-text-sec hover:text-text-main transition-colors p-2 rounded-md hover:bg-bg-surface border border-border-dark"
                 aria-expanded={isMobileMenuOpen}
                 aria-label="Toggle navigation menu"

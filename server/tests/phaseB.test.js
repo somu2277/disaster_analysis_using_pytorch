@@ -15,7 +15,8 @@ const {
 } = require('../utils/priorityRules');
 const ThermalAnalysis = require('../models/ThermalAnalysis');
 const thermalController = require('../controllers/thermalController');
-const { getConsistencyRunCount } = require('../services/thermalDetectorService');
+const { getConsistencyRunCount, analyzeThermalPipeline } = require('../services/thermalDetectorService');
+const { normalizeThermalResult } = require('../services/geminiThermalService');
 const { clampNumber } = require('../services/groqFallbackService');
 const { createAnalysisJob, updateAnalysisJob, getAnalysisJob } = require('../utils/analysisJobs');
 
@@ -127,6 +128,8 @@ test('B5 Damage: normalizeAndValidateDamage fixes 0..1 fraction bugs and rejects
 
 test('B7: validateDescriptionNumbers blocks invented LLM numbers and triggers deterministic template', () => {
   const detectorJson = {
+    clear: 4,
+    unclear: 9,
     confirmed: 4,
     possible: 9,
     estimated_min: 4,
@@ -145,14 +148,15 @@ test('B7: validateDescriptionNumbers blocks invented LLM numbers and triggers de
   assert.deepEqual(hallucinated.unexpectedNumbers, ['3', '38.4']);
 
   const grounded = validateDescriptionNumbers(
-    'Scan identified 4 confirmed and 9 possible detections (range 4 to 13). Manual verification advised.',
+    'Scan identified 4 clearly visible and 9 unclear detections (estimated total 4 to 13). Manual verification advised.',
     detectorJson
   );
   assert.equal(grounded.valid, true);
 
   const safeText = buildDeterministicThermalSummary(detectorJson);
-  assert.match(safeText, /4 confirmed and 9 possible/);
-  assert.match(safeText, /4 to 13/);
+  assert.match(safeText, /Clearly visible: 4/);
+  assert.match(safeText, /Unclear \/ partly visible: 9/);
+  assert.match(safeText, /Estimated total: 4 to 13/);
 });
 
 test('B3: summarizeRuns calculates median, spread, stdDev, agreement, and lowConfidence flag', () => {
@@ -279,4 +283,127 @@ test('Item 6 Spec: CONSISTENCY_RUNS defaults to 3 parallel calls and supports jo
   const fetched = getAnalysisJob(job.jobId);
   assert.equal(fetched.status, 'completed');
   assert.deepEqual(fetched.result, { ok: true });
+});
+
+test('Refined Schema: LLM fallback REJECTS output where clearCount/unclearCount do not match people list', () => {
+  assert.throws(
+    () =>
+      normalizeThermalResult({
+        clearCount: 2,
+        unclearCount: 1,
+        people: [
+          { id: 1, visibility: 'clear', reason: 'Full foreground person', temperatureAvailable: false, status: 'normal', bodyRegion: 'full body' },
+          { id: 2, visibility: 'unclear', reason: 'Blurred background shape', temperatureAvailable: false, status: 'unknown', bodyRegion: 'torso' }
+        ],
+        overallStatus: 'attention',
+        riskLevel: 'MEDIUM',
+        aiExplanation: 'Test explanation',
+        recommendations: []
+      }),
+    /Thermal LLM schema mismatch/
+  );
+
+  assert.throws(
+    () =>
+      normalizeThermalResult({
+        clearCount: 1,
+        unclearCount: 1,
+        people: [
+          { id: 1, visibility: 'clear', reason: 'Clear', temperatureAvailable: false, status: 'normal', bodyRegion: 'full body' },
+          { id: 2, visibility: 'clear', reason: 'Also clear', temperatureAvailable: false, status: 'normal', bodyRegion: 'full body' }
+        ],
+        overallStatus: 'normal',
+        riskLevel: 'LOW',
+        aiExplanation: 'Mismatch split',
+        recommendations: []
+      }),
+    /Thermal LLM schema mismatch/
+  );
+
+  const valid = normalizeThermalResult({
+    clearCount: 1,
+    unclearCount: 2,
+    people: [
+      { id: 1, visibility: 'clear', reason: 'Full body visible', temperatureAvailable: false, status: 'normal', bodyRegion: 'full body' },
+      { id: 2, visibility: 'unclear', reason: 'Partially occluded', temperatureAvailable: false, status: 'unknown', bodyRegion: 'head/shoulders' },
+      { id: 3, visibility: 'unclear', reason: 'Small distant figure', temperatureAvailable: false, status: 'unknown', bodyRegion: 'silhouette' }
+    ],
+    overallStatus: 'attention',
+    riskLevel: 'MEDIUM',
+    aiExplanation: 'Clearly visible: 1, Unclear / partly visible: 2.',
+    recommendations: ['Verify manually']
+  });
+
+  assert.equal(valid.clearCount, 1);
+  assert.equal(valid.unclearCount, 2);
+  assert.equal(valid.confidenceScore, null);
+});
+
+test('Refined Priority & Pipeline: uses clear + unclear upper bound, computes separate medians, and logs disagreement favoring detector', async () => {
+  assert.equal(computeThermalPriority({ clear: 0, unclear: 12, uncertainty: 'LOW' }), 'CRITICAL');
+  assert.equal(computeThermalPriority({ clear: 1, unclear: 4, uncertainty: 'LOW' }), 'HIGH');
+  assert.equal(computeThermalPriority({ clear: 1, unclear: 0, uncertainty: 'LOW' }), 'LOW');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-disaster-pipe-'));
+  const imgFile = path.join(tmpDir, 'crowd.jpg');
+  fs.writeFileSync(imgFile, Buffer.from('synthetic-test-image'));
+
+  try {
+    // 1. Mode B LLM fallback computes separate medians of clearCount & unclearCount + total min/max
+    const llmRuns = [
+      { clearCount: 4, unclearCount: 7, people: [], overallStatus: 'attention', aiExplanation: 'Clearly visible: 4, unclear: 7', recommendations: [] },
+      { clearCount: 4, unclearCount: 9, people: [], overallStatus: 'attention', aiExplanation: 'Clearly visible: 4, unclear: 9', recommendations: [] },
+      { clearCount: 5, unclearCount: 6, people: [], overallStatus: 'attention', aiExplanation: 'Clearly visible: 5, unclear: 6', recommendations: [] }
+    ];
+    let idx = 0;
+    const prevUrl = process.env.DETECTOR_SERVICE_URL;
+    delete process.env.DETECTOR_SERVICE_URL;
+
+    const fallbackRes = await analyzeThermalPipeline(imgFile, {
+      analyzeFallbackFn: async () => llmRuns[idx++]
+    });
+
+    if (prevUrl !== undefined) process.env.DETECTOR_SERVICE_URL = prevUrl;
+
+    assert.equal(fallbackRes.peopleSummary.clear, 4);
+    assert.equal(fallbackRes.peopleSummary.unclear, 7);
+    assert.equal(fallbackRes.peopleSummary.estimated_min, 4);
+    assert.equal(fallbackRes.peopleSummary.estimated_max, 11);
+    assert.equal(fallbackRes.consistency.min, 11);
+    assert.equal(fallbackRes.consistency.max, 13);
+
+    // 2. Detector vs LLM disagreement logs difference and always shows detector result
+    const loggedWarnings = [];
+    const detectorRes = await analyzeThermalPipeline(imgFile, {
+      callDetectorFn: async () => ({
+        radiometric: false,
+        people: {
+          clear: 4,
+          unclear: 9,
+          boxes: [
+            ...Array.from({ length: 4 }, (_, i) => ({ bbox: [10 * i, 10, 10 * i + 8, 90], bbox_norm: [0.1, 0.1, 0.2, 0.5], score: 0.85, tier: 'clear' })),
+            ...Array.from({ length: 9 }, (_, i) => ({ bbox: [10 * i, 100, 10 * i + 5, 130], bbox_norm: [0.1, 0.6, 0.15, 0.8], score: 0.22, tier: 'unclear' }))
+          ],
+          uncertainty: 'HIGH',
+          uncertainty_reasons: ['9 unclear / partly visible detection(s)'],
+          detector: 'yolov8s-test'
+        }
+      }),
+      summarizeDetectorFn: async () => null,
+      llmResult: { clearCount: 3, unclearCount: 0 },
+      logger: { warn: (...args) => loggedWarnings.push(args.join(' ')) }
+    });
+
+    assert.equal(detectorRes.detectorMode, 'trained_detector');
+    assert.equal(detectorRes.peopleSummary.clear, 4);
+    assert.equal(detectorRes.peopleSummary.unclear, 9);
+    assert.equal(detectorRes.peopleSummary.clear + detectorRes.peopleSummary.unclear, detectorRes.peopleSummary.boxes.length);
+    assert.equal(detectorRes.riskLevel, 'CRITICAL');
+    assert.equal(detectorRes.pathComparison.agreed, false);
+    assert.equal(detectorRes.pathComparison.winner, 'detector');
+    assert.equal(detectorRes.pathComparison.diff.total, 10);
+    assert.ok(loggedWarnings.some((msg) => msg.includes('Detector vs LLM Disagreement')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

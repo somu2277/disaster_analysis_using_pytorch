@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { ImageOff } from 'lucide-react';
 import { resolveAssetUrl } from '../../services/apiClient';
 
@@ -13,12 +13,9 @@ const SafeImage = ({
   fallbackText = 'Image unavailable on server',
   onClick
 }) => {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState(null);
   const resolvedSrc = resolveAssetUrl(src);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [resolvedSrc]);
+  const failed = failedSrc === resolvedSrc;
 
   if (!resolvedSrc || failed) {
     return (
@@ -43,7 +40,7 @@ const SafeImage = ({
         alt={alt}
         className={className}
         loading="lazy"
-        onError={() => setFailed(true)}
+        onError={() => setFailedSrc(resolvedSrc)}
       />
     </div>
   );

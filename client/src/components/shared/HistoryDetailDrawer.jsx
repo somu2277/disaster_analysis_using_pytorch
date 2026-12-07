@@ -3,11 +3,8 @@ import { X, Info, ImageOff } from 'lucide-react';
 import StatusBadge from '../ui/StatusBadge';
 
 const ImagePreviewBox = ({ src, alt, heightClass = 'h-40', maxHeightClass }) => {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const [failedSrc, setFailedSrc] = useState(null);
+  const failed = failedSrc === src;
 
   if (!src || failed) {
     return (
@@ -24,7 +21,7 @@ const ImagePreviewBox = ({ src, alt, heightClass = 'h-40', maxHeightClass }) => 
         src={src}
         alt={alt}
         className={maxHeightClass ? `${maxHeightClass} w-auto object-contain` : 'w-full h-full object-cover'}
-        onError={() => setFailed(true)}
+        onError={() => setFailedSrc(src)}
       />
     </div>
   );

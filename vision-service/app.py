@@ -15,10 +15,10 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from PIL import Image
 
 from detector import (
-    DEFAULT_CONFIRMED_CONF,
+    CLEAR_THRESHOLD,
     DEFAULT_IMGSZ,
-    DEFAULT_POSSIBLE_CONF,
     DEFAULT_WEIGHTS,
+    UNCLEAR_THRESHOLD,
     DetectorConfig,
     ThermalPersonDetector,
 )
@@ -60,10 +60,28 @@ async def detect_people(
     tiled: bool = Query(True),
     tta: bool = Query(True),
     clahe: bool = Query(False),
-    confirmed_conf: float = Query(DEFAULT_CONFIRMED_CONF, ge=0.05, le=0.95),
-    possible_conf: float = Query(DEFAULT_POSSIBLE_CONF, ge=0.01, le=0.9),
+    clear_threshold: Optional[float] = Query(None, ge=0.05, le=0.95),
+    unclear_threshold: Optional[float] = Query(None, ge=0.01, le=0.9),
+    confirmed_conf: Optional[float] = Query(None, ge=0.05, le=0.95),
+    possible_conf: Optional[float] = Query(None, ge=0.01, le=0.9),
     is_mocked: Optional[bool] = Query(False),
 ):
+    resolved_clear = (
+        clear_threshold
+        if clear_threshold is not None
+        else (confirmed_conf if confirmed_conf is not None else CLEAR_THRESHOLD)
+    )
+    resolved_unclear = (
+        unclear_threshold
+        if unclear_threshold is not None
+        else (possible_conf if possible_conf is not None else UNCLEAR_THRESHOLD)
+    )
+    if resolved_unclear > resolved_clear:
+        raise HTTPException(
+            status_code=422,
+            detail=f"unclear_threshold ({resolved_unclear}) must be <= clear_threshold ({resolved_clear}).",
+        )
+
     raw_bytes = await image.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded image payload is empty.")
@@ -80,8 +98,8 @@ async def detect_people(
         tiled=tiled,
         tta=tta,
         clahe=clahe,
-        confirmed_conf=confirmed_conf,
-        possible_conf=possible_conf,
+        clear_threshold=resolved_clear,
+        unclear_threshold=resolved_unclear,
     )
 
     try:

@@ -13,8 +13,12 @@ No hand-labelled images currently exist inside the repository, so evaluation ben
 - **Roboflow** (free public/starter workspace) — browser polygon/box labelling with YOLO v8 export.
 
 ### Thermal Annotation Rules (Class `0: person`)
-1. Draw tight boxes around **every visible human silhouette** (both large foreground figures AND small/partially occluded background pedestrians).
-2. If you can tell a warm blob in a crowd is an individual person (head + torso or separated silhouette), label it cleanly as `person`. Do not guess empty reflections.
+1. Draw tight boxes around **every visible human silhouette** (both clearly visible foreground figures AND unclear / partly visible background, cut-off, blurred, or overlapping pedestrians).
+2. In downstream detector outputs and human review:
+   - **Clearly visible**: whole or mostly whole person, large enough to see the body shape, score >= `CLEAR_THRESHOLD` (chosen on validation set), not heavily overlapped.
+   - **Unclear / partly visible**: score between `UNCLEAR_THRESHOLD` and `CLEAR_THRESHOLD`, or small, cut off, blurred, or overlapping with another person (requires manual check).
+   - **Below `UNCLEAR_THRESHOLD`**: ignored / not counted.
+3. If you can tell a warm blob in a crowd is an individual person (head + torso or separated silhouette), label it cleanly as `person`. Do not guess empty reflections.
 3. Export YOLO `.txt` labels (one file per image) AND save a `eval/thermal_ground_truth.json` manifest matching `eval/thermal_ground_truth.example.json`:
    - Assign `"split": "val"` (~10 images) for calibration sweeps (`possible_conf`, `confirmed_conf`, CLAHE check).
    - Assign `"split": "test"` (~20+ images) held strictly **untouched** until final measurement!

@@ -24,6 +24,7 @@ const StatusBadge = ({ status }) => {
       case 'LOW':
       case 'MINOR STRUCTURAL DAMAGE':
       case 'POSSIBLE':
+      case 'UNCLEAR':
         return 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A] dark:bg-[#451A03]/40 dark:text-[#FBBF24] dark:border-[#78350F]/60';
       case 'MEDIUM':
       case 'MODERATE STRUCTURAL DAMAGE':
@@ -34,6 +35,7 @@ const StatusBadge = ({ status }) => {
       case 'CRITICAL':
       case 'SEVERE STRUCTURAL DAMAGE':
       case 'CONFIRMED':
+      case 'CLEAR':
       case 'FAILED':
         return 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA] dark:bg-[#450A0A]/40 dark:text-[#F87171] dark:border-[#7F1D1D]/60';
       case 'UNCERTAIN':

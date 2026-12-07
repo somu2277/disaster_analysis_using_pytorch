@@ -3,7 +3,6 @@ const {
   DETERMINISTIC_SEED,
   toGeminiPart,
   parseJsonResponse,
-  normalizeConfidence,
   toNonNegativeInt,
   toNonEmptyString,
   normalizeStringList,
@@ -11,36 +10,45 @@ const {
 } = require('./groqFallbackService');
 
 const VALID_PERSON_STATUSES = new Set(['normal', 'elevated', 'attention', 'unknown']);
+const VALID_VISIBILITIES = new Set(['clear', 'unclear']);
 const VALID_RISK_LEVELS = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL', 'UNKNOWN']);
 
 const THERMAL_PROMPT = `Analyze this thermal image for disaster intelligence.
 Your task:
-1. Determine if humans are present.
-2. Scan systematically from foreground/left to right and count ONLY clearly distinguishable human figures (do not guess ambiguous distant background shapes or double-count overlapping limbs).
-3. Provide approximate body regions visible for each counted person.
-4. ONLY if reliable temperature information is available in the image, provide the temperature value (in Celsius). If unavailable, explicitly set temperatureAvailable to false and temperature to null. Do NOT hallucinate temperature measurements from standard colorized thermal images unless a scale/measurement is provided.
-5. Determine per-person status: normal (if normal temp or seems fine), elevated/attention (if high temp or seems in distress), or unknown.
-6. Provide a confidence score (0 to 1) for each person.
-7. Provide an explanation for each person, an overallStatus, a riskLevel (LOW, MEDIUM, HIGH, CRITICAL, or UNKNOWN), a detailed aiExplanation summary, and up to 4 concise operational recommendations grounded strictly in the visual findings.`;
+1. Determine if humans are present. Scan systematically from foreground/left to right and across the background.
+2. Count a person as clear only if their full body shape is distinguishable. Count every other possible person as unclear. Do not skip small or overlapping people.
+3. Return exact integer counts:
+   - clearCount: number of people in the "people" list with visibility "clear"
+   - unclearCount: number of people in the "people" list with visibility "unclear"
+4. In the "people" array, list EVERY counted individual (both "clear" and "unclear") with:
+   - id (1-based integer)
+   - visibility ("clear" or "unclear")
+   - reason (short visual reason why the person is clear or unclear, e.g. "full foreground silhouette", "small distant figure", "partially cut off at edge", or "overlaps neighbouring person")
+   - bodyRegion (visible region, e.g. "full body", "upper torso/head", "blurred distant figure")
+   - status: normal, elevated, attention, or unknown
+   - temperatureAvailable and temperature: ONLY if explicit radiometric temperature measurements/scale exist in the image. On colorized screenshots set temperatureAvailable to false and temperature to null.
+5. Your clearCount MUST equal the exact count of "clear" entries in people, and unclearCount MUST equal the exact count of "unclear" entries in people.
+6. Provide an overallStatus, riskLevel (LOW, MEDIUM, HIGH, CRITICAL, or UNKNOWN), a concise aiExplanation, and up to 4 operational recommendations grounded in the visual findings.`;
 
 const thermalSchema = {
   type: Type.OBJECT,
   properties: {
-    peopleDetected: { type: Type.INTEGER },
+    clearCount: { type: Type.INTEGER },
+    unclearCount: { type: Type.INTEGER },
     people: {
       type: Type.ARRAY,
       items: {
         type: Type.OBJECT,
         properties: {
           id: { type: Type.INTEGER },
+          visibility: { type: Type.STRING, enum: ['clear', 'unclear'] },
+          reason: { type: Type.STRING },
           temperature: { type: Type.NUMBER, nullable: true },
           temperatureAvailable: { type: Type.BOOLEAN },
           status: { type: Type.STRING, enum: ['normal', 'elevated', 'attention', 'unknown'] },
-          confidence: { type: Type.NUMBER },
-          bodyRegion: { type: Type.STRING },
-          explanation: { type: Type.STRING }
+          bodyRegion: { type: Type.STRING }
         },
-        required: ['id', 'temperatureAvailable', 'status', 'confidence', 'bodyRegion', 'explanation']
+        required: ['id', 'visibility', 'reason', 'temperatureAvailable', 'status', 'bodyRegion']
       }
     },
     overallStatus: { type: Type.STRING },
@@ -51,34 +59,35 @@ const thermalSchema = {
       items: { type: Type.STRING }
     }
   },
-  required: ['peopleDetected', 'people', 'overallStatus', 'riskLevel', 'aiExplanation', 'recommendations']
+  required: ['clearCount', 'unclearCount', 'people', 'overallStatus', 'riskLevel', 'aiExplanation', 'recommendations']
 };
 
 const thermalGroqJsonSchema = {
   type: 'object',
   properties: {
-    peopleDetected: { type: 'integer' },
+    clearCount: { type: 'integer' },
+    unclearCount: { type: 'integer' },
     people: {
       type: 'array',
       items: {
         type: 'object',
         properties: {
           id: { type: 'integer' },
+          visibility: { type: 'string', enum: ['clear', 'unclear'] },
+          reason: { type: 'string' },
           temperature: { type: ['number', 'null'] },
           temperatureAvailable: { type: 'boolean' },
           status: { type: 'string', enum: ['normal', 'elevated', 'attention', 'unknown'] },
-          confidence: { type: 'number' },
-          bodyRegion: { type: 'string' },
-          explanation: { type: 'string' }
+          bodyRegion: { type: 'string' }
         },
         required: [
           'id',
+          'visibility',
+          'reason',
           'temperature',
           'temperatureAvailable',
           'status',
-          'confidence',
-          'bodyRegion',
-          'explanation'
+          'bodyRegion'
         ],
         additionalProperties: false
       }
@@ -91,7 +100,7 @@ const thermalGroqJsonSchema = {
       items: { type: 'string' }
     }
   },
-  required: ['peopleDetected', 'people', 'overallStatus', 'riskLevel', 'aiExplanation', 'recommendations'],
+  required: ['clearCount', 'unclearCount', 'people', 'overallStatus', 'riskLevel', 'aiExplanation', 'recommendations'],
   additionalProperties: false
 };
 
@@ -109,14 +118,50 @@ function inferThermalRisk(people, overallStatus) {
 }
 
 /**
- * Normalize AI thermal output so it always satisfies ThermalAnalysisSchema constraints.
+ * Normalize and strictly validate AI thermal fallback output.
+ * Rejects any output where clearCount/unclearCount do not match the person list breakdown.
  */
 function normalizeThermalResult(raw, meta = {}) {
-  const source = raw && typeof raw === 'object' ? raw : {};
-  const rawPeople = Array.isArray(source.people) ? source.people : [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Thermal LLM schema error: response must be a JSON object.');
+  }
 
-  const people = rawPeople.map((person, index) => {
-    const item = person && typeof person === 'object' ? person : {};
+  const clearCount = raw.clearCount;
+  const unclearCount = raw.unclearCount;
+  if (!Number.isInteger(clearCount) || clearCount < 0) {
+    throw new Error(`Thermal LLM schema error: clearCount must be a non-negative integer (got ${clearCount}).`);
+  }
+  if (!Number.isInteger(unclearCount) || unclearCount < 0) {
+    throw new Error(`Thermal LLM schema error: unclearCount must be a non-negative integer (got ${unclearCount}).`);
+  }
+  if (!Array.isArray(raw.people)) {
+    throw new Error('Thermal LLM schema error: people must be an array matching clearCount + unclearCount.');
+  }
+
+  let actualClear = 0;
+  let actualUnclear = 0;
+
+  const people = raw.people.map((person, index) => {
+    const item = person && typeof person === 'object' ? person : null;
+    if (!item) {
+      throw new Error(`Thermal LLM schema error: people[${index}] must be an object.`);
+    }
+
+    const visibility = typeof item.visibility === 'string' ? item.visibility.trim().toLowerCase() : '';
+    if (!VALID_VISIBILITIES.has(visibility)) {
+      throw new Error(
+        `Thermal LLM schema error: people[${index}].visibility must be "clear" or "unclear" (got "${item.visibility}").`
+      );
+    }
+
+    if (visibility === 'clear') actualClear += 1;
+    else actualUnclear += 1;
+
+    const reason = typeof item.reason === 'string' ? item.reason.trim() : '';
+    if (!reason) {
+      throw new Error(`Thermal LLM schema error: people[${index}].reason must be a non-empty string.`);
+    }
+
     const parsedTemp = Number(item.temperature);
     const hasTemp =
       Boolean(item.temperatureAvailable) &&
@@ -129,34 +174,42 @@ function normalizeThermalResult(raw, meta = {}) {
 
     return {
       id: toNonNegativeInt(item.id, index + 1) || index + 1,
+      visibility,
+      tier: visibility,
+      reason,
       temperature: hasTemp ? parsedTemp : null,
       temperatureAvailable: hasTemp,
       status,
-      confidence: normalizeConfidence(item.confidence, 0.5),
-      bodyRegion: toNonEmptyString(item.bodyRegion, 'visible torso/head'),
-      explanation: toNonEmptyString(item.explanation, 'Thermal signature detected.')
+      confidence: null,
+      scoreIsDetectorProbability: false,
+      bodyRegion: toNonEmptyString(item.bodyRegion, visibility === 'clear' ? 'full body' : 'partial silhouette'),
+      explanation: reason
     };
   });
 
+  if (actualClear !== clearCount || actualUnclear !== unclearCount || people.length !== clearCount + unclearCount) {
+    throw new Error(
+      `Thermal LLM schema mismatch: clearCount=${clearCount} (list has ${actualClear}), unclearCount=${unclearCount} (list has ${actualUnclear}), total=${people.length}.`
+    );
+  }
+
   const overallStatus = toNonEmptyString(
-    source.overallStatus,
+    raw.overallStatus,
     people.some((p) => p.status === 'attention' || p.status === 'elevated') ? 'attention' : 'normal'
   );
-  const rawRisk = typeof source.riskLevel === 'string' ? source.riskLevel.trim().toUpperCase() : '';
+  const rawRisk = typeof raw.riskLevel === 'string' ? raw.riskLevel.trim().toUpperCase() : '';
   const riskLevel = VALID_RISK_LEVELS.has(rawRisk) ? rawRisk : inferThermalRisk(people, overallStatus);
 
-  const confidenceScore = people.length > 0
-    ? Number((people.reduce((sum, p) => sum + p.confidence, 0) / people.length).toFixed(3))
-    : null;
-
   return {
-    peopleDetected: Math.max(toNonNegativeInt(source.peopleDetected, people.length), people.length),
+    clearCount,
+    unclearCount,
+    peopleDetected: clearCount + unclearCount,
     people,
     overallStatus,
     riskLevel,
-    confidenceScore,
-    aiExplanation: toNonEmptyString(source.aiExplanation, 'Thermal image analysis completed.'),
-    recommendations: normalizeStringList(source.recommendations, 5),
+    confidenceScore: null,
+    aiExplanation: toNonEmptyString(raw.aiExplanation, 'Thermal image analysis completed.'),
+    recommendations: normalizeStringList(raw.recommendations, 5),
     _meta: {
       provider: meta.provider || 'unknown',
       model: meta.model || 'unknown',
@@ -199,3 +252,8 @@ exports.analyzeThermal = async (imagePath) => {
     normalize: normalizeThermalResult
   });
 };
+
+exports.normalizeThermalResult = normalizeThermalResult;
+exports.THERMAL_PROMPT = THERMAL_PROMPT;
+exports.thermalSchema = thermalSchema;
+exports.thermalGroqJsonSchema = thermalGroqJsonSchema;

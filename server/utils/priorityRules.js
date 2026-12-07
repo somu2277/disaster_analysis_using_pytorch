@@ -11,10 +11,12 @@ const VALID_DAMAGE_LEVELS = new Set(['NO DAMAGE', 'LOW', 'MEDIUM', 'HIGH', 'UNCE
 const VALID_UNCERTAINTIES = new Set(['LOW', 'MEDIUM', 'HIGH']);
 
 /**
- * Compute thermal triage priority strictly from upper-bound estimates and uncertainty.
- * Invariant: when uncertainty === 'HIGH', priority can NEVER be 'LOW'.
+ * Compute thermal triage priority using clear as lower bound and clear + unclear as upper bound.
+ * Invariant: when upper bound is large or uncertainty === 'HIGH', priority can NEVER be 'LOW'.
  */
 function computeThermalPriority({
+  clear,
+  unclear,
   confirmed = 0,
   possible = 0,
   estimatedMin,
@@ -22,8 +24,10 @@ function computeThermalPriority({
   uncertainty = 'MEDIUM',
   hasDistress = false
 } = {}) {
-  const safeConfirmed = Math.max(0, Number.isFinite(Number(confirmed)) ? Math.trunc(Number(confirmed)) : 0);
-  const safePossible = Math.max(0, Number.isFinite(Number(possible)) ? Math.trunc(Number(possible)) : 0);
+  const resolvedClear = clear !== undefined ? clear : confirmed;
+  const resolvedUnclear = unclear !== undefined ? unclear : possible;
+  const safeConfirmed = Math.max(0, Number.isFinite(Number(resolvedClear)) ? Math.trunc(Number(resolvedClear)) : 0);
+  const safePossible = Math.max(0, Number.isFinite(Number(resolvedUnclear)) ? Math.trunc(Number(resolvedUnclear)) : 0);
   const floorMin = Number.isFinite(Number(estimatedMin)) ? Math.max(safeConfirmed, Math.trunc(Number(estimatedMin))) : safeConfirmed;
   const upperMax = Number.isFinite(Number(estimatedMax))
     ? Math.max(floorMin, Math.trunc(Number(estimatedMax)))
@@ -59,6 +63,8 @@ function validateDescriptionNumbers(text, detectorData = {}) {
 
   const allowed = new Set();
   const numericCandidates = [
+    detectorData.clear,
+    detectorData.unclear,
     detectorData.confirmed,
     detectorData.possible,
     detectorData.estimated_min,
@@ -87,26 +93,23 @@ function validateDescriptionNumbers(text, detectorData = {}) {
  * Deterministic 2-sentence fallback summary citing strictly grounded detector JSON values.
  */
 function buildDeterministicThermalSummary(detectorData = {}) {
-  const confirmed = toNonNegativeInt(detectorData.confirmed, 0);
-  const possible = toNonNegativeInt(detectorData.possible, 0);
-  const estMin = toNonNegativeInt(detectorData.estimated_min, confirmed);
-  const estMax = Math.max(estMin, toNonNegativeInt(detectorData.estimated_max, confirmed + possible));
+  const clear = toNonNegativeInt(detectorData.clear ?? detectorData.confirmed, 0);
+  const unclear = toNonNegativeInt(detectorData.unclear ?? detectorData.possible, 0);
+  const estMin = toNonNegativeInt(detectorData.estimated_min, clear);
+  const estMax = Math.max(estMin, toNonNegativeInt(detectorData.estimated_max, clear + unclear));
   const uncertainty = VALID_UNCERTAINTIES.has(String(detectorData.uncertainty || '').toUpperCase())
     ? String(detectorData.uncertainty).toUpperCase()
     : 'MEDIUM';
 
   const sourceLabel = detectorData.detectorMode === 'trained_detector'
     ? `Detector (${detectorData.detector || 'YOLOv8'})`
-    : 'AI vision consistency fallback';
+    : 'Estimated by AI vision model, may vary:';
 
-  const countClause =
-    estMin === estMax
-      ? `identified ${confirmed} confirmed and ${possible} possible person detection(s) (estimate: ${estMax})`
-      : `identified ${confirmed} confirmed and ${possible} possible person detection(s) (estimated range ${estMin} to ${estMax})`;
+  const countClause = `Clearly visible: ${clear}, Unclear / partly visible: ${unclear} (Estimated total: ${estMin} to ${estMax})`;
 
   const guidance =
-    uncertainty === 'HIGH' || uncertainty === 'MEDIUM'
-      ? `Uncertainty is ${uncertainty}; verify possible or overlapping targets visually before dispatching teams.`
+    unclear > 0 || uncertainty === 'HIGH' || uncertainty === 'MEDIUM'
+      ? `Uncertainty is ${uncertainty}; unclear detections need manual verification before dispatching rescue.`
       : `Uncertainty is LOW across detected targets; temperature values are not measurable from non-radiometric imagery.`;
 
   return `${sourceLabel} ${countClause}. ${guidance}`;

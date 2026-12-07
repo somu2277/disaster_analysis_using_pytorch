@@ -5,13 +5,14 @@ import { getDetectorSourceLabel, getUncertaintyWarning } from '../../utils/therm
 /**
  * Displays mandatory honesty banners:
  * - Red MOCK warning whenever mocked payloads are flagged
- * - Uncertainty verification warning for MEDIUM / HIGH uncertainty
- * - Model/detector version, baseline/LLM-estimate flag, and multi-run agreement stats
+ * - Rescue dispatch verification banner for unclear detections / MEDIUM or HIGH uncertainty
+ * - Model/detector version, baseline/LLM-estimate flag, and parallel run clear/unclear + min/max stats
  */
 const HonestyBanners = ({ record, summary }) => {
   if (!record) return null;
 
-  const uncertaintyWarning = summary ? getUncertaintyWarning(summary.uncertainty) : null;
+  const unclearCount = summary?.unclear ?? 0;
+  const uncertaintyWarning = summary ? getUncertaintyWarning(summary.uncertainty, unclearCount) : null;
   const sourceLabel = getDetectorSourceLabel(record);
   const consistency = record.consistency;
 
@@ -39,7 +40,7 @@ const HonestyBanners = ({ record, summary }) => {
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <div className="font-semibold">
-              {summary.uncertainty} UNCERTAINTY: {uncertaintyWarning}.
+              {uncertaintyWarning} ({summary.uncertainty} uncertainty).
             </div>
             {summary.uncertaintyReasons?.length > 0 && (
               <p className="text-[12px] opacity-90">{summary.uncertaintyReasons.join(' ')}</p>
@@ -73,11 +74,15 @@ const HonestyBanners = ({ record, summary }) => {
           )}
         </div>
 
-        {consistency && consistency.count > 1 && (
+        {consistency && Array.isArray(consistency.runs) && consistency.runs.length > 1 && (
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-muted tabular-nums">
             <Info className="w-3.5 h-3.5 shrink-0" />
             <span>
-              Runs ({consistency.count}): [{consistency.runs.join(', ')}] • Range {consistency.min}–{consistency.max} • σ={consistency.stdDev} • Agreement {Math.round((consistency.agreementScore || 0) * 100)}%
+              Runs ({consistency.runs.length}): totals [{consistency.runs.join(', ')}] • Min–Max total {consistency.min} to {consistency.max}
+              {consistency.clearMedian !== null && consistency.clearMedian !== undefined
+                ? ` • Medians (clear=${consistency.clearMedian}, unclear=${consistency.unclearMedian})`
+                : ''}
+              {' '}• σ={consistency.stdDev} • Agreement {Math.round((consistency.agreementScore || 0) * 100)}%
             </span>
             {consistency.lowConfidence && (
               <span className="px-1.5 py-0.5 rounded bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA] font-semibold">

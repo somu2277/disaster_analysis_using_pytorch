@@ -22,10 +22,15 @@ import numpy as np
 
 DEFAULT_WEIGHTS = os.getenv("DETECTOR_WEIGHTS_PATH", "yolov8s.pt")
 DEFAULT_PERSON_CLASS_ID = int(os.getenv("THERMAL_PERSON_CLASS_ID", "0"))
-DEFAULT_CONFIRMED_CONF = float(os.getenv("DETECTOR_CONFIRMED_CONF", "0.45"))
-DEFAULT_POSSIBLE_CONF = float(os.getenv("DETECTOR_POSSIBLE_CONF", "0.12"))
+CLEAR_THRESHOLD = float(os.getenv("CLEAR_THRESHOLD", os.getenv("DETECTOR_CONFIRMED_CONF", "0.45")))
+UNCLEAR_THRESHOLD = float(os.getenv("UNCLEAR_THRESHOLD", os.getenv("DETECTOR_POSSIBLE_CONF", "0.12")))
+DEFAULT_CONFIRMED_CONF = CLEAR_THRESHOLD
+DEFAULT_POSSIBLE_CONF = UNCLEAR_THRESHOLD
 DEFAULT_IMGSZ = int(os.getenv("DETECTOR_IMGSZ", "1280"))
 DEFAULT_NMS_IOU = float(os.getenv("DETECTOR_NMS_IOU", "0.45"))
+DEFAULT_MIN_CLEAR_AREA_RATIO = float(os.getenv("CLEAR_MIN_AREA_RATIO", "0.008"))
+DEFAULT_MIN_CLEAR_HEIGHT_RATIO = float(os.getenv("CLEAR_MIN_HEIGHT_RATIO", "0.08"))
+DEFAULT_CLEAR_OVERLAP_IOU = float(os.getenv("CLEAR_OVERLAP_IOU", "0.25"))
 
 
 @dataclass
@@ -34,11 +39,30 @@ class DetectorConfig:
     tiled: bool = True
     tta: bool = True
     clahe: bool = False
-    confirmed_conf: float = DEFAULT_CONFIRMED_CONF
-    possible_conf: float = DEFAULT_POSSIBLE_CONF
+    clear_threshold: float = CLEAR_THRESHOLD
+    unclear_threshold: float = UNCLEAR_THRESHOLD
+    confirmed_conf: Optional[float] = None
+    possible_conf: Optional[float] = None
     nms_iou: float = DEFAULT_NMS_IOU
     tile_overlap: float = 0.25
     person_class_id: int = DEFAULT_PERSON_CLASS_ID
+    min_clear_area_ratio: float = DEFAULT_MIN_CLEAR_AREA_RATIO
+    min_clear_height_ratio: float = DEFAULT_MIN_CLEAR_HEIGHT_RATIO
+    clear_overlap_iou: float = DEFAULT_CLEAR_OVERLAP_IOU
+
+    def __post_init__(self) -> None:
+        if self.confirmed_conf is not None:
+            self.clear_threshold = float(self.confirmed_conf)
+        if self.possible_conf is not None:
+            self.unclear_threshold = float(self.possible_conf)
+        self.clear_threshold = float(self.clear_threshold)
+        self.unclear_threshold = float(self.unclear_threshold)
+        if self.unclear_threshold > self.clear_threshold:
+            raise ValueError(
+                f"UNCLEAR_THRESHOLD ({self.unclear_threshold}) must be <= CLEAR_THRESHOLD ({self.clear_threshold})."
+            )
+        self.confirmed_conf = self.clear_threshold
+        self.possible_conf = self.unclear_threshold
 
 
 def compute_file_sha256_prefix(file_path: str, length: int = 8) -> str:
@@ -137,15 +161,29 @@ def assign_tiers_and_format(
     detections: List[Dict[str, Any]],
     width: int,
     height: int,
-    confirmed_conf: float,
-    possible_conf: float,
+    clear_threshold: Optional[float] = None,
+    unclear_threshold: Optional[float] = None,
+    confirmed_conf: Optional[float] = None,
+    possible_conf: Optional[float] = None,
+    min_clear_area_ratio: float = DEFAULT_MIN_CLEAR_AREA_RATIO,
+    min_clear_height_ratio: float = DEFAULT_MIN_CLEAR_HEIGHT_RATIO,
+    clear_overlap_iou: float = DEFAULT_CLEAR_OVERLAP_IOU,
 ) -> List[Dict[str, Any]]:
-    """Filter above possible_conf, assign confirmed/possible tier, and format clamped boxes."""
-    formatted: List[Dict[str, Any]] = []
+    """
+    Filter detections below unclear_threshold, then tier kept boxes into 'clear' vs 'unclear'
+    using detector score, bounding-box size relative to the image, and IoU overlap with neighbours.
+    """
+    eff_clear = float(clear_threshold if clear_threshold is not None else (confirmed_conf if confirmed_conf is not None else CLEAR_THRESHOLD))
+    eff_unclear = float(unclear_threshold if unclear_threshold is not None else (possible_conf if possible_conf is not None else UNCLEAR_THRESHOLD))
 
+    img_w = max(width, 1)
+    img_h = max(height, 1)
+    img_area = max(img_w * img_h, 1)
+
+    kept_boxes: List[Dict[str, Any]] = []
     for det in detections:
         score = float(det["score"])
-        if score < possible_conf:
+        if score < eff_unclear:
             continue
 
         x1, y1, x2, y2 = det["bbox"]
@@ -157,18 +195,54 @@ def assign_tiers_and_format(
         if cx2 <= cx1 or cy2 <= cy1:
             continue
 
-        tier = "confirmed" if score >= confirmed_conf else "possible"
-        formatted.append(
+        box_w = cx2 - cx1
+        box_h = cy2 - cy1
+        area_ratio = (box_w * box_h) / img_area
+        height_ratio = box_h / img_h
+
+        kept_boxes.append(
             {
                 "bbox": [cx1, cy1, cx2, cy2],
                 "bbox_norm": [
-                    round(cx1 / max(width, 1), 4),
-                    round(cy1 / max(height, 1), 4),
-                    round(cx2 / max(width, 1), 4),
-                    round(cy2 / max(height, 1), 4),
+                    round(cx1 / img_w, 4),
+                    round(cy1 / img_h, 4),
+                    round(cx2 / img_w, 4),
+                    round(cy2 / img_h, 4),
                 ],
                 "score": round(score, 4),
+                "area_ratio": round(area_ratio, 5),
+                "height_ratio": round(height_ratio, 4),
+            }
+        )
+
+    formatted: List[Dict[str, Any]] = []
+    for idx, box in enumerate(kept_boxes):
+        max_neighbour_iou = 0.0
+        for other_idx, other in enumerate(kept_boxes):
+            if other_idx == idx:
+                continue
+            iou = compute_iou(box["bbox"], other["bbox"])
+            if iou > max_neighbour_iou:
+                max_neighbour_iou = iou
+
+        reasons: List[str] = []
+        if box["score"] < eff_clear:
+            reasons.append("score_below_clear_threshold")
+        if box["area_ratio"] < min_clear_area_ratio or box["height_ratio"] < min_clear_height_ratio:
+            reasons.append("small_relative_size")
+        if max_neighbour_iou >= clear_overlap_iou:
+            reasons.append("overlapping_neighbour")
+
+        tier = "unclear" if reasons else "clear"
+        tier_reason = ", ".join(reasons) if reasons else "clear_body_shape"
+
+        formatted.append(
+            {
+                **box,
+                "max_neighbour_iou": round(max_neighbour_iou, 4),
                 "tier": tier,
+                "visibility": tier,
+                "tier_reason": tier_reason,
             }
         )
 
@@ -181,17 +255,17 @@ def compute_uncertainty(boxes: List[Dict[str, Any]], width: int, height: int) ->
     Deterministic uncertainty classifier for disaster recall safety.
 
     Rules:
-    - HIGH when possible detections >= 4, OR possible > confirmed with >= 2 boxes,
+    - HIGH when unclear detections >= 4, OR unclear > clear with >= 2 boxes,
       OR >= 45% of boxes are tiny (<0.8% image area / <8% height), OR >= 2 pairs overlap (IoU >= 0.25).
-    - MEDIUM when possible detections >= 1, OR >= 1 overlapping pair, OR >= 20% small boxes.
+    - MEDIUM when unclear detections >= 1, OR >= 1 overlapping pair, OR >= 20% small boxes.
     - LOW otherwise.
     """
     total = len(boxes)
     if total == 0:
-        return "MEDIUM", ["Zero people detected above possible threshold; manual visual verification advised."]
+        return "MEDIUM", ["Zero people detected above unclear threshold; manual visual verification advised."]
 
-    confirmed_count = sum(1 for b in boxes if b["tier"] == "confirmed")
-    possible_count = sum(1 for b in boxes if b["tier"] == "possible")
+    clear_count = sum(1 for b in boxes if b.get("tier") in ("clear", "confirmed"))
+    unclear_count = sum(1 for b in boxes if b.get("tier") in ("unclear", "possible"))
     img_area = max(width * height, 1)
 
     small_count = 0
@@ -199,37 +273,37 @@ def compute_uncertainty(boxes: List[Dict[str, Any]], width: int, height: int) ->
         x1, y1, x2, y2 = box["bbox"]
         box_area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
         box_h_ratio = max(0.0, y2 - y1) / max(height, 1)
-        if (box_area / img_area) < 0.008 or box_h_ratio < 0.08:
+        if (box_area / img_area) < DEFAULT_MIN_CLEAR_AREA_RATIO or box_h_ratio < DEFAULT_MIN_CLEAR_HEIGHT_RATIO:
             small_count += 1
 
     overlap_pairs = 0
     for i in range(total):
         for j in range(i + 1, total):
-            if compute_iou(boxes[i]["bbox"], boxes[j]["bbox"]) >= 0.25:
+            if compute_iou(boxes[i]["bbox"], boxes[j]["bbox"]) >= DEFAULT_CLEAR_OVERLAP_IOU:
                 overlap_pairs += 1
 
     small_ratio = small_count / total
     reasons: List[str] = []
 
-    if possible_count > 0:
-        reasons.append(f"{possible_count} low-confidence candidate detection(s) in possible tier.")
+    if unclear_count > 0:
+        reasons.append(f"{unclear_count} unclear / partly visible detection(s) require manual check.")
     if overlap_pairs > 0:
         reasons.append(f"{overlap_pairs} overlapping bounding-box pair(s) (crowd occlusion risk).")
     if small_ratio >= 0.2:
         reasons.append(f"{small_count}/{total} detected figures are small relative to frame resolution.")
 
     if (
-        possible_count >= 4
-        or (total >= 2 and possible_count > confirmed_count)
+        unclear_count >= 4
+        or (total >= 2 and unclear_count > clear_count)
         or small_ratio >= 0.45
         or overlap_pairs >= 2
     ):
         return "HIGH", reasons
 
-    if possible_count >= 1 or overlap_pairs >= 1 or small_ratio >= 0.2:
+    if unclear_count >= 1 or overlap_pairs >= 1 or small_ratio >= 0.2:
         return "MEDIUM", reasons
 
-    return "LOW", ["Detections are well-separated and above confirmed threshold."]
+    return "LOW", ["All detections are clearly visible, well-separated, and above clear threshold."]
 
 
 PredictFn = Callable[[np.ndarray, int, float, int], List[Dict[str, Any]]]
@@ -304,12 +378,12 @@ class ThermalPersonDetector:
         raw_detections: List[Dict[str, Any]] = []
 
         # Pass 1: Full-frame inference at high imgsz
-        raw_detections.extend(self._run_raw_inference(working, cfg.imgsz, cfg.possible_conf, cfg.person_class_id))
+        raw_detections.extend(self._run_raw_inference(working, cfg.imgsz, cfg.unclear_threshold, cfg.person_class_id))
 
         # Pass 2: Horizontal-flip TTA on full frame
         if cfg.tta:
             flipped = cv2.flip(working, 1)
-            for det in self._run_raw_inference(flipped, cfg.imgsz, cfg.possible_conf, cfg.person_class_id):
+            for det in self._run_raw_inference(flipped, cfg.imgsz, cfg.unclear_threshold, cfg.person_class_id):
                 fx1, fy1, fx2, fy2 = det["bbox"]
                 raw_detections.append(
                     {
@@ -325,7 +399,7 @@ class ThermalPersonDetector:
                 crop_h, crop_w = crop.shape[:2]
                 tile_imgsz = max(640, min(cfg.imgsz, max(crop_w, crop_h)))
 
-                for det in self._run_raw_inference(crop, tile_imgsz, cfg.possible_conf, cfg.person_class_id):
+                for det in self._run_raw_inference(crop, tile_imgsz, cfg.unclear_threshold, cfg.person_class_id):
                     bx1, by1, bx2, by2 = det["bbox"]
                     raw_detections.append(
                         {
@@ -337,7 +411,7 @@ class ThermalPersonDetector:
                 if cfg.tta:
                     crop_flipped = cv2.flip(crop, 1)
                     for det in self._run_raw_inference(
-                        crop_flipped, tile_imgsz, cfg.possible_conf, cfg.person_class_id
+                        crop_flipped, tile_imgsz, cfg.unclear_threshold, cfg.person_class_id
                     ):
                         bx1, by1, bx2, by2 = det["bbox"]
                         raw_detections.append(
@@ -352,19 +426,24 @@ class ThermalPersonDetector:
             merged,
             width=width,
             height=height,
-            confirmed_conf=cfg.confirmed_conf,
-            possible_conf=cfg.possible_conf,
+            clear_threshold=cfg.clear_threshold,
+            unclear_threshold=cfg.unclear_threshold,
+            min_clear_area_ratio=cfg.min_clear_area_ratio,
+            min_clear_height_ratio=cfg.min_clear_height_ratio,
+            clear_overlap_iou=cfg.clear_overlap_iou,
         )
 
-        confirmed = sum(1 for b in formatted_boxes if b["tier"] == "confirmed")
-        possible = sum(1 for b in formatted_boxes if b["tier"] == "possible")
+        clear_count = sum(1 for b in formatted_boxes if b["tier"] == "clear")
+        unclear_count = sum(1 for b in formatted_boxes if b["tier"] == "unclear")
         uncertainty, reasons = compute_uncertainty(formatted_boxes, width=width, height=height)
 
         return {
-            "confirmed": confirmed,
-            "possible": possible,
-            "estimated_min": confirmed,
-            "estimated_max": confirmed + possible,
+            "clear": clear_count,
+            "unclear": unclear_count,
+            "confirmed": clear_count,
+            "possible": unclear_count,
+            "estimated_min": clear_count,
+            "estimated_max": clear_count + unclear_count,
             "boxes": formatted_boxes,
             "uncertainty": uncertainty,
             "uncertainty_reasons": reasons,
@@ -374,8 +453,10 @@ class ThermalPersonDetector:
             "tiled": bool(cfg.tiled),
             "clahe": bool(cfg.clahe),
             "imgsz": int(cfg.imgsz),
-            "confirmed_threshold": cfg.confirmed_conf,
-            "possible_threshold": cfg.possible_conf,
+            "clear_threshold": cfg.clear_threshold,
+            "unclear_threshold": cfg.unclear_threshold,
+            "confirmed_threshold": cfg.clear_threshold,
+            "possible_threshold": cfg.unclear_threshold,
             "image_width": int(width),
             "image_height": int(height),
         }
