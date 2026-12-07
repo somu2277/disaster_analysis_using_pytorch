@@ -23,7 +23,7 @@ const {
 } = require('../utils/priorityRules');
 const { summarizeRuns } = require('../utils/consistencyStats');
 
-const DETECTOR_TIMEOUT_MS = 35000;
+const DETECTOR_TIMEOUT_MS = Number.parseInt(process.env.DETECTOR_TIMEOUT_MS || '90000', 10);
 const GROQ_TEXT_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
 function getConsistencyRunCount() {
